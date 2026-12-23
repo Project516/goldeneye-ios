@@ -129,6 +129,10 @@ over a black screen while the log looks clean. Run on a GPU with
 `GE_PCDUMP=700-700 GE_QUITFRAME=705`, which saves the frame to `ppm/`, and open
 it.
 
+**Test touch without a phone.** `tools_pc/touch_test.c` tests the layout and
+finger tracking. `tools_pc/touch_inject.c` plays a scripted touch session in the
+Linux build.
+
 **Check both paths.** The front end and `-level_09` exercise different code:
 `-level_09` skips the front end entirely, so a front-end regression is
 invisible to it. A change that touches thread stacks, the window, or the
