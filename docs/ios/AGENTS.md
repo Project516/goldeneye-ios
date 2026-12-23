@@ -97,7 +97,8 @@ tools_pc/run-headless.sh 25 -level_09   # a solo level
 
 **Never run it on the real display.** The window takes focus every time it
 opens, so a sweep makes the machine unusable for whoever is at the keyboard.
-`run-headless.sh` uses Xvfb, which gives Mesa software GL: slower, same frames.
+`run-headless.sh` uses Xvfb, which gives Mesa software GL. It is slower and drops some geometry (see
+below).
 It also unsets `WAYLAND_DISPLAY` and forces `SDL_VIDEODRIVER=x11`, without
 which SDL2 picks its Wayland backend and opens a real window on the real
 screen no matter what `DISPLAY` says. `xvfb-run` alone is not enough.
@@ -121,6 +122,12 @@ grep -E "quit requested after|no frame rendered|FATAL" run.log
 Front end is around 1100 frames in 40 s. Zero frames plus a `kernel heartbeat`
 line means it hung, whatever the VI count says (that is D197). Two
 verification passes were reported as clean before this was noticed.
+
+**Look at the picture on a real GPU.** Mesa's software renderer, which Xvfb
+uses, drops surfaces that cross behind the camera. Facility then shows a gun
+over a black screen while the log looks clean. Run on a GPU with
+`GE_PCDUMP=700-700 GE_QUITFRAME=705`, which saves the frame to `ppm/`, and open
+it.
 
 **Check both paths.** The front end and `-level_09` exercise different code:
 `-level_09` skips the front end entirely, so a front-end regression is
