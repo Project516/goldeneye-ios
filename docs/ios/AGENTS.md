@@ -132,6 +132,9 @@ it.
 **Test touch without a phone.** `tools_pc/touch_test.c` tests the layout and
 finger tracking. `tools_pc/touch_inject.c` plays a scripted touch session in the
 Linux build.
+Give each parallel session its own display (`xvfb-run -n <number>`). With `-a` they
+can share one, and SDL drops gamepad input, touch buttons included, in every
+window without focus.
 
 **Check both paths.** The front end and `-level_09` exercise different code:
 `-level_09` skips the front end entirely, so a front-end regression is
