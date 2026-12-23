@@ -114,8 +114,9 @@ jobs:
       - name: Fail if the build did not produce an app
         run: |
           APP=build-ios/Release-iphoneos/GoldenEye.app/GoldenEye
-          if [ ! -f "$APP" ]; then
-            echo "No binary at $APP. See the job summary for the errors." >&2
+          # The cached build tree can hold an app from an earlier commit.
+          if ! grep -q "BUILD SUCCEEDED" build.log || [ ! -f "$APP" ]; then
+            echo "The build did not produce $APP. See the job summary for the errors." >&2
             exit 1
           fi
           echo "Built $APP"
