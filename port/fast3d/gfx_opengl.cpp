@@ -1514,7 +1514,19 @@ static bool gfx_opengl_read_attempt(GLuint readFbo, GLenum buf, const char* tag,
     glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
     glReadBuffer(buf);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+    if (gl_es) {
+        // ES guarantees only GL_RGBA for reading a color buffer.
+        std::vector<uint8_t> rgba((size_t)width * height * 4);
+        glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        uint8_t *out = (uint8_t *)pixels;
+        for (size_t i = 0; i < (size_t)width * height; i++) {
+            out[i * 3 + 0] = rgba[i * 4 + 0];
+            out[i * 3 + 1] = rgba[i * 4 + 1];
+            out[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+    } else {
+        glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+    }
     GLenum e = glGetError();
     if (e) {
         sysLogPrintf(LOG_WARNING, "dump_bound_fbo: %s err 0x%x (%ux%u)", tag, (unsigned)e, width, height);
