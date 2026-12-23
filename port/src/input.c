@@ -403,6 +403,8 @@ float portCrosshairHealthRatio(void)
  * the slot player's fields directly. */
 static int padTriggerPct;               /* defined (with its default) further down */
 static u32 padActPrev[MAX_PADS];        /* D469: per-slot previous action-held bitset (edges track through menus too) */
+#define NEXT_WPN_POLLS 6                /* 0.1 s */
+static int nextWpnPolls[MAX_PADS];      /* polls left of a next-weapon press */
 static int padSelectPrev[MAX_PADS];     /* Select (BACK) edge per pad (D472: was one shared flag) */
 static int s_ovOwner = -1;              /* D472: pad that opened the F10 overlay (-1 = keyboard/none) */
 
@@ -3249,6 +3251,17 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
             button = po.button;
             if (po.crouch) crouchNow = 1;
             if (po.gadgetEdge) inputCycleGadget();
+
+            /* The game only sees the last poll of each frame, so a one-poll
+             * press is lost below 60 fps. Fire ends the press early, because
+             * A with fire means previous weapon. */
+            if ((po.actHeld & ~padActPrev[idx]) & (1u << PA_NEXTWPN))
+                nextWpnPolls[idx] = NEXT_WPN_POLLS;
+            if (!(pc.facePlayable || pc.tank) || (button & GE_CONT_G)) nextWpnPolls[idx] = 0;
+            if (nextWpnPolls[idx] > 0) {
+                button |= GE_CONT_A;
+                nextWpnPolls[idx]--;
+            }
             padActPrev[idx] = po.actHeld;
         }
 
