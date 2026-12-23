@@ -48,10 +48,10 @@ netcode, and shipping anything ROM-derived.
   command streams into modern draw calls. Shared lineage across sm64-port,
   Perfect Dark PC, and the GoldenEye PC port.
 - **rendering backend** - a concrete implementation of `gfx_rendering_api.h`
-  (currently only desktop GL). The iOS one is new work.
+  (`gfx_opengl.cpp`). iOS uses it with an OpenGL ES 3.0 context.
 - **DRAM views** - the port's two aliased mappings of N64 working RAM at
-  `0x70000000` and `0x80000000`, plus the cart image at `0x10000000`. See
-  `port/src/dram.c`. Whether iOS permits these is the project's gating risk.
+  `0x70000000` and `0x80000000`, plus the cart image at `0x10000000`, all
+  offset by `PORT_ADDR_BASE`. See `memory-rebase.md`.
 - **__PAGEZERO** - the unmapped guard region at the bottom of a Mach-O address
   space, 4 GB by default on arm64, which covers all three DRAM/cart addresses.
 - **probe** - `probe/`, the Stage 0 throwaway app that answers the __PAGEZERO
@@ -83,7 +83,7 @@ Context is scarce. Load by tier, do not blind-read whole files.
     you need. 57 source comments point into it.
   - `docs/dev/findings.md` for the `Dxx` log. Jump via the index at the top of
     section F. 136 distinct `Dxx` labels appear in code comments.
-  - `docs/dev/LINUX-PORT.md` now that Linux is the verification platform.
+  - `docs/ios/findings.md` for findings made in this fork.
 
 ## Verifying a change
 
@@ -125,11 +125,13 @@ verification passes were reported as clean before this was noticed.
 **Check both paths.** The front end and `-level_09` exercise different code:
 `-level_09` skips the front end entirely, so a front-end regression is
 invisible to it. A change that touches thread stacks, the window, or the
-segment table has to be run through both. See "A regression worth
-remembering" in `memory-rebase.md`.
+segment table has to be run through both.
 
-For memory work, watch for `n64mem:` and `D60` lines, which report the window
-and any rejected DMA target.
+**Check the iOS code paths that Linux can run.** Build with Clang
+(`-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++`), which uses the same
+`port_cxx` target as iOS, and run with `--gl-version 3.0es` for the iOS shaders.
+For memory work, configure with `-DPORT_ADDR_STRICT=ON` and watch for
+`portAddr:` and `PORT_ADDR_STRICT` lines.
 
 **A Linux run proves nothing about iOS-only code.** Every
 `#if defined(PLATFORM_IOS)` block is compiled out here, so that code is only
@@ -158,7 +160,7 @@ string table says whether a `PLATFORM_IOS` block made it into the build. The
 symbol table says whether SDL's iOS entry point and its Objective-C classes
 are linked (`_SDL_main` in our text plus `_main` in SDL's means libSDL2main's
 `main` is calling ours). GNU `nm` cannot read Mach-O; the 20-line LC_SYMTAB
-reader in D200 works. Doing this retired four hypotheses at once, after I had
+reader in iOS-200 works. Doing this retired four hypotheses at once, after I had
 already committed a fix for one of them that turned out to be a no-op.
 
 **The app reports to Documents, and stamps its build.** `ge007-boot.txt` is
@@ -191,31 +193,20 @@ Secrets:
 
 | Secret | Used by | What it is |
 |---|---|---|
-| `IPA_DROP_TOKEN` | `ios-configure`, `ios-ipa` | Fine-grained PAT with `contents: write` on `goldeneye-ios-builds` and nothing else. |
+| `IPA_DROP_TOKEN` | `ios-ipa` | Fine-grained PAT with `contents: write` on `goldeneye-ios-builds` and nothing else. |
 
-That one token does two jobs: publishing the IPA, and downloading the ROM,
-which lives as the `rom-ntsc-u` release asset on the same private repo. A
-Cloudflare-fronted R2 URL was the first choice and still works from a
-workstation, but it 403s a GitHub runner, so the bucket is out of the CI path.
-Splitting off a read-only token for the ROM would be tighter; one token is what
-exists today.
-
-`ios-configure` treats the ROM as optional: without it `gen_romassets.py`
-sizes the images segment from the CSV maximum, which is short and wrong at
-runtime but compiles fine, and that workflow only reports the error profile.
-`ios-ipa` treats it as required. Both delete it, and everything derived from
-it, before the job ends. Run `ios-ipa` with `check_token_only=true` to verify
-the token on a Linux runner without building anything.
+That one token publishes the IPA and downloads the ROM, which is the
+`rom-ntsc-u` release asset on the same private repo. `ios-ipa` needs the ROM
+only to convert the asset sidecars, and deletes it before the job ends.
+`ios-configure` needs neither the ROM nor the token. Run `ios-ipa` with
+`check_token_only=true` to verify the token on a Linux runner.
 
 Because the repo is public, a workflow must never run with these secrets on a
 `pull_request` from a fork, and must never use `pull_request_target`. GitHub
 withholds secrets from fork PRs on `pull_request`, so keep it that way.
 
-`ios-ipa.yml` produces a real IPA: the bundle target and `Info.plist` landed,
-and the arm64 Mach-O links. It will not render yet, because fast3d still
-targets desktop GL rather than GLES3 or Metal, so expect an app that installs
-and launches and then fails at renderer init. That is the point of building
-it: the renderer work needs something to test against.
+On iOS the screen is not framebuffer 0, because SDL draws through its own
+framebuffer object. `gfx_opengl.cpp` routes every bind of 0 to the real one.
 
 `ios-configure.yml` ends by requiring `GoldenEye.app/GoldenEye` to exist. The
 build step is `continue-on-error` so the diagnostic steps can still harvest
@@ -225,59 +216,23 @@ step ran.
 
 ## Upstream
 
-This is a hard fork. It does not track or merge
-[goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port), and the
-squashed import means `git cherry-pick` will not work. Individual upstream
-fixes are still worth porting by hand, roughly monthly. Diff the file, apply
-the change, and credit the upstream commit in the message, as the Linux
-bring-up fixes did.
+This is a hard fork of
+[goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port). Import
+each upstream release whole, then keep the iOS changes on top. Merging or
+porting single fixes conflicts across most of the pointer code, because both
+sides fixed the same bugs separately.
 
-To review what is new upstream:
+Synced through: **`v0.7.0` (`3ec0906b`, 2026-11-28)**. Update this on every sync.
 
-```sh
-git remote add upstream https://github.com/jkdansereau/goldeneye-pc-port.git
-git fetch upstream --tags
-git log --oneline <last-sync>..upstream/main
-```
+Leave these out of an import:
 
-Import base: `e4fc9dd0`. Synced through: **`v0.2.2` (`298e75e8`, 2026-09-16)**,
-partially. Update this line on every sync.
+- `docs/media`, `docs/img`, the website files, `pi/`, `reference/` and
+  `.github/`.
+- The screenshot sets and mod tools under `tools_pc/` (`golden`, `xbla`,
+  `texpack`, `playerdrive`, `modpatch`, `abpad`, `sweep-captures`, `mods-*`).
+- Upstream's `README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` and
+  `.gitignore`.
 
-Upstream rewrote its history between our import and v0.2.0, so our `v0.1.0`
-tag (`cbed324d`) is not an ancestor of `upstream/main`. The equivalent commit
-on the current line is `5c394458`, which is the base to diff from, not the tag.
-
-That range is 233 commits and about 5300 added lines in `src/` and `port/`.
-Four fixes were ported by hand, being the ones that bear on a 64-bit arm64
-host:
-
-| Ours | Upstream | What |
-| --- | --- | --- |
-| `a7f55e4f` | `52477b44` (D248) | scheduler read a client flag at a hardcoded 8-byte offset, halving the port to 30 fps on 64-bit |
-| `c675010e` | `1ba83ba4` (D255) | `vtxstore_fix_refs` read a `Model*` through a 4-byte enum field |
-| `c828f61a` | `1db6992e` (D203/D253) | `stanCheckLinkedSpecialTile` prototype disagreed with its callers' typedef, so `outFlags` landed in the wrong register |
-| `431e8025` | `70bc9d65` (D250) | uncached `getenv` per texture bind, plus a 10x `sysSleep` unit bug in the frame pacer |
-
-Deliberately not ported, with reasons, so a later sync does not re-litigate
-them:
-
-- **Drop-in ROM conversion** (`b2d5551e`, upstream issue #6). Reads as the
-  answer to our on-device asset problem and is not: it spawns a PyInstaller
-  frozen Python binary as a subprocess. iOS allows neither. A native C
-  converter would solve it; that is our work to do, not upstream's.
-- **Native macOS support** (upstream PR #88, open). Intel only, built with
-  Homebrew GNU GCC, and it keeps the below-4 GB fixed mappings, which x86-64
-  macOS allows because `__PAGEZERO` there is `0x10000`. None of that transfers
-  to arm64 iOS. The Mach-O plumbing in it (`gen_macho_syms.py`,
-  `macho_weak_aliases.s`, main-thread AppKit polling) is the only overlap, and
-  we already solved the clang side of it differently.
-- **Audio, input, sky, options-overlay and mouse-aim work.** Real, but Phase 3
-  and 4 for us, and entangled with features rather than portability. D230
-  (RAW16 wavetables are big-endian in the ROM) will matter when we start
-  audio; port it then.
-- **fast3d texture and geometry fixes** (D195, D217, D228, D229, D233). Worth
-  taking, backend-independent, but tangled into the same `gfx_pc.cpp` hunks as
-  the FOV and options features. Port as its own pass.
-
-Upstream has done nothing on GLES, Metal, or arm64: the rendering backend
-remains ours alone.
+Check any new file under `assets/` against the ROM rule above before committing.
+Upstream's first-run ROM converter starts a separate program, which iOS does not
+allow, so the converted assets still come from `ios-ipa`.

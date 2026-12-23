@@ -7,33 +7,19 @@ SideStore. No Mac is involved anywhere in the process.
 
 ## Status
 
-Nothing is playable on iOS yet. Here is where things actually stand.
+The iOS build is not confirmed playable yet.
 
-The desktop build runs. On Linux it boots, renders, and the front end works:
-menu, mission select, briefing, mission start. Audio is not implemented on any
-platform. There is a backlog of cosmetic rendering bugs in
-`docs/dev/GRAPHICS-BACKLOG.md`.
+The desktop build runs on Linux with GCC or Clang. The front end, levels and
+audio come from upstream v0.7.0. The OpenGL ES 3.0 renderer that iOS uses also
+runs on Linux with `--gl-version 3.0es`.
 
-The memory rebase is done on Linux. The game runs on the 4 GiB window: a 180
-second front-end run and a 90 second `-level_09` run both complete with no
-crash. See `docs/ios/memory-rebase.md`.
+Still open on iOS: a device test of the current build, touch controls, and an
+audio check. Converting the ROM's assets on the device is not supported, so the
+converted files are copied in next to the ROM.
 
-Next is the iOS target itself: a CMake iOS toolchain, an SDL2 iOS backend, a
-GLES3 or Metal renderer, touch controls, and getting the ROM in through the
-Files app.
-
-Two things gated that work and both are settled, measured on a real device
-rather than argued from documentation:
-
-- iOS cannot map any address below `0x100000000`, which is where the desktop
-  port places the cart image and both DRAM views. All three fail with
-  `KERN_INVALID_ADDRESS`. The replacement is a single 4 GiB-aligned window
-  where an N64 address `v` becomes `W + v`. That is verified working on device,
-  including `vm_remap` aliasing for the KSEG0 mirror and thread stacks.
-- The build needed GCC's `-fplan9-extensions`, which Clang does not have. All
-  236 C translation units now compile under Clang using `-fms-extensions`.
-
-Details and measurements: `docs/ios/memory-rebase.md` and `docs/ios/plan.html`.
+iOS cannot map any address below `0x100000000`, where the desktop port keeps
+the N64's memory. The iOS build moves that memory to `0x300000000`. See
+`docs/ios/memory-rebase.md`.
 
 ## You need your own ROM
 
@@ -73,12 +59,8 @@ path from the compiler's directory and a shim sends it somewhere wrong.
 This is a hard fork of
 [jkdansereau/goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port),
 which is itself built on the [GoldenEye
-decompilation](https://gitlab.com/kholdfuzion/goldeneye_src). It was imported
-as a single commit rather than a fork, does not track upstream, and will not
-merge from it.
-
-Some fixes here came from upstream's unmerged branches and are credited in the
-commit that introduced them.
+decompilation](https://gitlab.com/kholdfuzion/goldeneye_src). Upstream
+releases are imported as single commits, with the iOS changes on top.
 
 ## Licence
 

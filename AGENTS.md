@@ -3,13 +3,12 @@
 This is a fork of [goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port)
 that adds an iOS target. Upstream's guidance for the port codebase follows
 below and still applies. Read `docs/ios/AGENTS.md` before touching anything
-under `probe/`, `.github/workflows/probe-ios.yml`, or the memory-mapping code
-in `port/src/dram.c`, `port/src/romdata.c` and `port/src/libultra.c`.
+under `probe/`, `.github/workflows/`, or the memory-mapping code in
+`port/src/port_addr.c`, `port/src/dram.c`, `port/src/romdata.c` and
+`port/src/libultra.c`.
 
-The one thing to know up front: iOS cannot map any address below
-`0x100000000`, so the fixed mappings at `0x10000000`, `0x70000000` and
-`0x80000000` do not exist on that platform. They are being rebased onto a
-single 4 GiB-aligned window. See `docs/ios/plan.html`.
+iOS cannot map any address below `0x100000000`, so N64 memory is moved to
+`0x300000000` there. See `docs/ios/memory-rebase.md`.
 
 ---
 
@@ -50,7 +49,7 @@ single 4 GiB-aligned window. See `docs/ios/plan.html`.
 ```
 
 Needs CMake + SDL2 + zlib + OpenGL, and must run from the MSYS2 MINGW64 shell
-(see `build-pc.sh` header and `docs/building.md`). ROM goes in `./data/`
+on Windows (see `build-pc.sh` header and `docs/building.md`). ROM goes in `./data/`
 (not distributed); assets must be extracted from it first (`docs/building.md`).
 
 ## Verification ritual (after any build-affecting change)
@@ -60,17 +59,3 @@ Needs CMake + SDL2 + zlib + OpenGL, and must run from the MSYS2 MINGW64 shell
 3. **Syntax.** Every touched file must parse; `./build-pc.sh` is the final word.
 
 Run `/linkcheck` for this sweep. Record new findings in `docs/dev/findings.md` §F/§H style (next `Dxx` label after the last used) and add the label to the §F index.
-
-## Phase status (summary — see README + `docs/dev/findings.md` for detail)
-
-- **Phase 0–1.5:** done. Build system, boot chain, OS-shim layer, fast3d
-  integration, first frames, full intro rendering.
-- **Phase 2 (rendering):** in progress. All 21 solo levels load + render +
-  survive an unattended window; front end (menu → mission select → briefing →
-  start) is functional; file-backed EEPROM saves work. Cosmetic defects are
-  parked in `docs/dev/GRAPHICS-BACKLOG.md`.
-- **Phase 3 (audio + input):** input layer done (`port/src/input.c`); polish
-  bugs open (D118* mouse-look residuals; interactive feel-checks owed). Audio
-  not started — libaudio → SDL, copy-and-adapt from the PD port's `mixer.c`.
-- **Phase 4 (saves + polish):** file-backed EEPROM done; widescreen, config,
-  rebinding UI outstanding.
