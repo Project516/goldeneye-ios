@@ -7,12 +7,6 @@ name: ios-ipa
 #
 # Manual only, on purpose: it costs a macOS runner and it needs two secrets.
 #
-# The IPA this produces installs and launches but does not yet render: fast3d
-# still targets desktop GL 3.3 rather than GLES3 or Metal, so expect it to
-# fail at renderer init on device. It is built anyway because it exercises the
-# whole delivery chain, and because a bundle that boots is the thing the
-# renderer work gets tested against.
-#
 # The IPA contains no ROM data. romassets_u.s is nothing but absolute cart
 # addresses, so the ROM is needed at build time only to convert the asset
 # sidecars, and it plus everything derived from it is deleted before publish.
@@ -74,23 +68,6 @@ jobs:
         run: |
           [ -n "$DROP_TOKEN" ] || { echo "IPA_DROP_TOKEN secret is missing" >&2; exit 1; }
 
-      # From a release asset on the private drop repo. Deleted, along with
-      # everything derived from it, before the IPA is published.
-      - name: Fetch the ROM
-        env:
-          GH_TOKEN: ${{ secrets.IPA_DROP_TOKEN }}
-        run: |
-          gh release download rom-ntsc-u \
-            --repo Project516/goldeneye-ios-builds \
-            --pattern baserom.u.z64 --clobber
-          echo "abe01e4aeb033b6c0836819f549c791b26cfde83  baserom.u.z64" | shasum -c -
-
-      - name: Extract assets
-        run: ./scripts/extract_baserom.u.sh
-
-      - name: Regenerate ROM-asset symbol file (US, Mach-O)
-        run: python3 scripts/gen_romassets.py u --macho
-
       - name: Build
         run: |
           cmake -S . -B build-ios -G Xcode \
@@ -120,6 +97,17 @@ jobs:
           zip -qry goldeneye-ios.ipa Payload
           ls -la goldeneye-ios.ipa
 
+      # From a release asset on the private drop repo. Deleted, along with
+      # everything derived from it, before the IPA is published.
+      - name: Fetch the ROM
+        env:
+          GH_TOKEN: ${{ secrets.IPA_DROP_TOKEN }}
+        run: |
+          gh release download rom-ntsc-u \
+            --repo Project516/goldeneye-ios-builds \
+            --pattern baserom.u.z64 --clobber
+          echo "abe01e4aeb033b6c0836819f549c791b26cfde83  baserom.u.z64" | shasum -c -
+
       # The three emit scripts read data/ge007.<region>.z64 and write the
       # sidecar dirs the port loads at runtime. Same scripts and same order
       # that prepare-assets.py runs for the Windows bundle.
@@ -135,7 +123,7 @@ jobs:
           #
           # These will not be byte-identical to a locally built set: the emit
           # scripts recompress each record, and different zlib builds emit
-          # different-length deflate streams. D199. It is this run's
+          # different-length deflate streams. iOS-199. It is this run's
           # "ALL CHECKS PASSED" that certifies the shipped sidecars.
           test -s data/pcmodels-ntsc-final/pcmodels.bin
           test -s data/pccg-ntsc-final/pccg.bin
@@ -154,7 +142,7 @@ jobs:
       # failure in any of them must not leave it there.
       - name: Drop the ROM and the converted assets
         if: always()
-        run: rm -rf baserom.u.z64 assets data Payload
+        run: rm -rf baserom.u.z64 data Payload
 
       - name: Publish to the private drop repo
         env:
@@ -173,11 +161,8 @@ jobs:
              ROM. These are converted from the ROM at build time and cannot be
              produced on the device.
 
-          The renderer still targets desktop GL, so expect this to fail at
-          renderer init rather than to play.
-
-          When it does, \`ge007.log\` appears in that same folder. That is the
-          whole log, not just the crash, and it is what to send back.
+          If it fails, send back \`ge007.log\` and \`ge007-boot.txt\` from that
+          same folder.
           EOF
           gh release create "$TAG" \
             goldeneye-ios.ipa goldeneye-ios-assets.tar.gz \

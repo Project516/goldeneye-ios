@@ -7,7 +7,7 @@ contact_links:
     url: https://github.com/Project516/goldeneye-ios/blob/master/docs/ios/AGENTS.md
     about: Where the iOS port stands and why. Read before filing an iOS issue.
   - name: Known rendering defects
-    url: https://github.com/Project516/goldeneye-ios/blob/master/docs/dev/GRAPHICS-BACKLOG.md
+    url: https://github.com/Project516/goldeneye-ios/blob/master/docs/ROADMAP.md
     about: Cosmetic or rendering issues already known and tracked. Check before filing.
   - name: Security vulnerability
     url: https://github.com/Project516/goldeneye-ios/security/advisories/new
