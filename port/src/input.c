@@ -83,6 +83,7 @@
 #include "input.h"
 #include "envflag.h"
 #include "optionsoverlay.h"
+#include "touch.h"
 #include "video.h"
 #include "net/netplay.h"   /* D1056: the netplay session's input-side seam (GE_ONLINE) */
 /* D194 absolute aim: read-only access to the live camera (struct player).
@@ -1229,6 +1230,8 @@ static void inputOpenPads(void)
 {
     const int inMatch = inputMpSplit();
 
+    touchPadsChanged();
+
     /* 1. drop pads that are gone (the handle of a detached pad is dead) */
     for (int s = 0; s < MAX_PADS; ++s) {
         if (pads[s] && !SDL_GameControllerGetAttached(pads[s])) {
@@ -1758,6 +1761,7 @@ static int crouchMode = 1;   /* 0 = hold, 1 = toggle (latched crouch input); D55
 static void padMapSelfTest(void);
 int inputInit(void)
 {
+    touchInit();
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
             sysLogPrintf(LOG_WARNING, "input: SDL_INIT_GAMECONTROLLER failed: %s",
@@ -1920,9 +1924,25 @@ void inputForceNumPlayers(void)
     }
 }
 
+static enum TouchMode touchModeNow(void)
+{
+    if (optionsOverlayIsOpen() ||
+        (current_menu != GE_MENU_RUN_STAGE && current_menu != GE_MENU_INVALID)) {
+        return TOUCH_MODE_MENU;
+    }
+    if (slotPlayer() && (!slotPlayer()->outside_watch_menu || slotPlayer()->pause_state)) {
+        return TOUCH_MODE_WATCH;
+    }
+    return TOUCH_MODE_GAME;
+}
+
 void inputUpdate(void)
 {
     if (SDL_AtomicSet(&s_rescanReq, 0)) inputRescanPads();   /* D450 */
+    if (touchActive()) {
+        captureArmed = 1;   /* dragging takes the locked-mouse path, with no click to lock it */
+        touchUpdate(touchModeNow(), &mouseDX, &mouseDY);
+    }
     SDL_GameControllerUpdate();
     if (s_seatCompactOwed && !inputMpSplit()) {
         inputOpenPads();   /* DNEW-mp-1: match over -> compact the seats */

@@ -82,6 +82,10 @@ static void gfx_opengl_bind_framebuffer(GLenum target, GLuint fbo) {
     glad_glBindFramebuffer(target, fbo ? fbo : gl_window_fbo);
 }
 
+GLuint gfx_opengl_window_fbo(void) {
+    return gl_window_fbo;
+}
+
 static void gfx_opengl_read_buffer(GLenum src) {
     glad_glReadBuffer(gl_window_fbo && src != GL_NONE ? GL_COLOR_ATTACHMENT0 : src);
 }

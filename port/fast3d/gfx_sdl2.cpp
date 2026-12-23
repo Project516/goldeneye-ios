@@ -9,6 +9,8 @@
 #include "gfx_screen_config.h"
 #include "input.h"
 #include "ge007_icon.h"
+#include "gfx_opengl.h"
+#include "touch.h"
 #if defined(PLATFORM_MACOS)
 #include <OpenGL/OpenGL.h>   /* D952: CGL swap interval */
 #endif
@@ -473,6 +475,7 @@ static void gfx_sdl_handle_events(void) {
 #else
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        touchEvent(&event);
         switch (event.type) {
             case SDL_KEYDOWN:
                 if (event.key.keysym.sym == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT)) {
@@ -823,6 +826,9 @@ static void gfx_sdl_swap_buffers_begin(void) {
     if (target_fps && !portOwnsPresentationCadence()) {
         sync_framerate_with_timer();
     }
+    int drawableW = 0, drawableH = 0;
+    SDL_GL_GetDrawableSize(wnd, &drawableW, &drawableH);
+    gfx_touch_draw(drawableW, drawableH);
     if (gfx_pre_swap_hook) {
         gfx_pre_swap_hook();
     }

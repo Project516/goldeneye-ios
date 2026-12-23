@@ -11,6 +11,12 @@ extern "C" {
 /* D482: GL_RENDERER captured at init ("" if unknown). */
 const char *gfx_opengl_renderer_string(void);
 
+/* GL name of the framebuffer that is the screen. */
+unsigned int gfx_opengl_window_fbo(void);
+
+/* Draws the touch controls over the window (gfx_touch.cpp). */
+void gfx_touch_draw(int width, int height);
+
 /* Frame capture (dev tool, env GE_PCDUMP=1) — see gfx_opengl.cpp. */
 bool gfx_opengl_pcdump_enabled(void);
 bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const char* path);

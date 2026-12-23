@@ -33,6 +33,7 @@ extern void exit(int status);
 #include "config.h"
 #include "texpack.h"   /* D615: HD texture packs */
 #include "video.h"
+#include "touch.h"
 #include "input.h"
 #include "optionsoverlay.h"
 #include "audio.h"
@@ -1792,6 +1793,7 @@ void videoPumpEvents(void)
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+        touchEvent(&ev);
         switch (ev.type) {
         case SDL_DROPFILE:   /* D1046: a mod dropped on the window */
             moddropHandleDrop(ev.drop.file);
