@@ -10,6 +10,10 @@
 static int s_enabled = -1;          /* Input.TouchControls: -1 auto (iOS only), 0 off, 1 on */
 static int s_lookSens = 100;        /* Input.TouchLookSens, percent */
 
+/* Mouse pixels per point dragged at 100%. The game turns about 0.02 degrees per
+ * mouse pixel, and a thumb has only half a phone screen to turn around in. */
+#define LOOK_GAIN 15.0
+
 static SDL_SpinLock s_lock;         /* guards touch_core.c: three threads use it */
 static SDL_Joystick *s_joy;         /* the virtual gamepad while touch is in use */
 
@@ -131,8 +135,8 @@ void touchUpdate(enum TouchMode mode, double *dx, double *dy)
     SDL_JoystickSetVirtualAxis(s_joy, SDL_CONTROLLER_AXIS_TRIGGERLEFT,
         st.buttons & (1u << TOUCH_AIM) ? SDL_JOYSTICK_AXIS_MAX : SDL_JOYSTICK_AXIS_MIN);
 
-    *dx += st.lookX * s_lookSens / 100.0;
-    *dy += st.lookY * s_lookSens / 100.0;
+    *dx += st.lookX * LOOK_GAIN * s_lookSens / 100.0;
+    *dy += st.lookY * LOOK_GAIN * s_lookSens / 100.0;
 }
 
 int touchFrameShapes(TouchShape *out, int pixelW, int pixelH)
