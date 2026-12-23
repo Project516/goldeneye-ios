@@ -9,7 +9,7 @@
 #include "gfx_screen_config.h"
 #include "input.h"
 #include "ge007_icon.h"
-#if defined(__APPLE__)
+#if defined(PLATFORM_MACOS)
 #include <OpenGL/OpenGL.h>   /* D952: CGL swap interval */
 #endif
 #if defined(_WIN32)
@@ -43,7 +43,7 @@ static bool vsync_enabled = true;
  * the VSync inside flushBuffer, as SDL2 did on macOS. Must be called with the
  * context current (both callers are: init on the host thread, live config on
  * the render thread). */
-#if defined(__APPLE__)
+#if defined(PLATFORM_MACOS)
 static int s_cglSwapInterval = 0;
 static bool gfx_sdl_apply_swap_interval(int interval) {
     SDL_GL_SetSwapInterval(0);
@@ -264,11 +264,15 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
     // if that doesn't work, try 3.2 core in case we're on mac, 2.1 compat as a last resort
     static u32 glver[][3] = {
         { 0, 0, 0                                    }, // for command line override
+#if defined(PLATFORM_IOS)
+        { 3, 0, SDL_GL_CONTEXT_PROFILE_ES            }, // the only GL iOS has
+#else
         { 3, 0, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY }, // 3.0: default, has all the features required
         { 4, 1, SDL_GL_CONTEXT_PROFILE_CORE          }, // 4.1core: macs only have core profile and this is the latest
         { 3, 2, SDL_GL_CONTEXT_PROFILE_CORE          }, // 3.2core: older macs will only have this at best
         { 3, 0, SDL_GL_CONTEXT_PROFILE_ES            }, // es3: don't really support ES properly, but we can try
         { 2, 1, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY }, // 2.1: absolute last resort, will still require GLSL130 as an extension
+#endif
     };
 
     u32 verstart = 1;
@@ -320,7 +324,7 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
     }
 
     SDL_GL_MakeCurrent(wnd, ctx);
-#if defined(__APPLE__)
+#if defined(PLATFORM_MACOS)
     gfx_sdl_apply_swap_interval(1);   /* D952 */
 #else
     SDL_GL_SetSwapInterval(1);
@@ -863,7 +867,7 @@ static void gfx_sdl_set_window_title(const char *title) {
 }
 
 static int gfx_sdl_get_swap_interval(void) {
-#if defined(__APPLE__)
+#if defined(PLATFORM_MACOS)
     return s_cglSwapInterval;   /* D952 */
 #else
     return SDL_GL_GetSwapInterval();
@@ -871,7 +875,7 @@ static int gfx_sdl_get_swap_interval(void) {
 }
 
 static bool gfx_sdl_set_swap_interval(int interval) {
-#if defined(__APPLE__)
+#if defined(PLATFORM_MACOS)
     const bool success = gfx_sdl_apply_swap_interval(interval);   /* D952 */
 #else
     const bool success = SDL_GL_SetSwapInterval(interval) >= 0;

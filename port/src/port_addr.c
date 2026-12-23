@@ -32,6 +32,8 @@
 #if defined(PLATFORM_MACOS) && defined(PLATFORM_ARM)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#elif defined(PLATFORM_IOS)
+#include <mach/mach.h>
 #endif
 
 uintptr_t g_portImageBase = 0;
@@ -187,7 +189,29 @@ void portAddrInit(void)
      * and macOS (0x1_00xxxxxx + slide). */
     g_portUseImageRel = (g_portImageBase >= (uintptr_t)PORT_ADDR_WINDOW) ? 1 : 0;
 
-#if PORT_ADDR_BASE != 0
+#if defined(PLATFORM_IOS)
+    /* iOS refuses a 4 GiB reservation, so claim only the ranges the port maps.
+     * Without VM_FLAGS_OVERWRITE this fails if anything is already there. */
+    {
+        static const struct { uintptr_t off; vm_size_t size; const char *what; } r[] = {
+            { 0x10000000u, 64u << 20, "cart" },
+            { PORT_IOS_STACK_OFF, PORT_IOS_STACK_SIZE, "stacks" },
+            { 0x70000000u, PORT_DRAM_SIZE, "DRAM V1" },
+            { 0x80000000u, PORT_DRAM_SIZE, "DRAM V2" },
+        };
+        for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
+            const vm_address_t want = (vm_address_t)PORT_ADDR_BASE + r[i].off;
+            vm_address_t addr = want;
+            kern_return_t kr = vm_map(mach_task_self(), &addr, r[i].size, 0,
+                                      VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE,
+                                      VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+            if (kr != KERN_SUCCESS || addr != want) {
+                sysFatalError("portAddr: cannot reserve %s at 0x%llx (%s)", r[i].what,
+                              (unsigned long long)want, mach_error_string(kr));
+            }
+        }
+    }
+#elif PORT_ADDR_BASE != 0
     {
         /* Non-clobbering: VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE fails with
          * KERN_NO_SPACE if the range is already in use, rather than silently

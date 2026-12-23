@@ -622,8 +622,13 @@ void osCreateThread(OSThread *t, OSId id, void (*entry)(void *), void *arg,
  *
  * On Linux (PORT_ADDR_BASE == 0) the window is not reserved, so keep the
  * original MAP_32BIT allocation: addresses below 2 GiB truncate identically. */
+#if defined(PLATFORM_IOS)
+#define PORT_STACK_REGION_OFF  PORT_IOS_STACK_OFF
+#define PORT_STACK_REGION_SIZE PORT_IOS_STACK_SIZE
+#else
 #define PORT_STACK_REGION_OFF  0xA0000000ULL
 #define PORT_STACK_REGION_SIZE (512ULL << 20)
+#endif
 #define PORT_STACK_GUARD       0x4000ULL
 
 static uintptr_t s_stackNext = 0;

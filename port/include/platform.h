@@ -21,6 +21,7 @@
   #else
     #define PLATFORM_MACOS 1
   #endif
+  #define PLATFORM_DARWIN 1   /* macOS or iOS */
 #elif defined(__linux__)
   #define PLATFORM_LINUX 1
 #else

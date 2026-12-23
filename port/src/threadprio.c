@@ -26,7 +26,7 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
-#elif defined(PLATFORM_MACOS)
+#elif defined(PLATFORM_DARWIN)
   #include <pthread.h>
   #include <pthread/qos.h>
 #else
@@ -57,7 +57,7 @@ void sysThreadRaisePriority(const char *role, int level)
     } else {
         sysLogPrintf(LOG_WARNING, "D959: %s thread priority not raised (error %lu)", role, (unsigned long)GetLastError());
     }
-#elif defined(PLATFORM_MACOS)
+#elif defined(PLATFORM_DARWIN)
     (void)level;
     const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (rc == 0) {

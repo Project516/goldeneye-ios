@@ -16,6 +16,11 @@
 cmake_minimum_required(VERSION 3.16)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 
+# iOS also sets APPLE. Configure with -DCMAKE_SYSTEM_NAME=iOS (see docs/ios/).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(TARGET_IOS TRUE)
+endif()
+
 # The decomp uses the `#define inherits struct` pattern (47x in
 # src/bondtypes.h): a nested `struct Base;` inside a derived struct. GCC
 # treats this as embedding the full base struct (correct layout, matches the
@@ -24,7 +29,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 # (GCC does hard-error on the one struct that declares a member with the same
 # name as an inherited one — CCTVRecord's `pad` — see docs/internals.md.)
 # An explicit -DCMAKE_C_COMPILER=... always wins.
-if(NOT DEFINED CMAKE_C_COMPILER)
+if(NOT DEFINED CMAKE_C_COMPILER AND NOT TARGET_IOS)
   if(CMAKE_HOST_APPLE)
     # Homebrew installs real GNU GCC with a version suffix; /usr/bin/gcc is
     # Apple Clang and does not support the Plan 9 struct extensions required
@@ -51,7 +56,11 @@ if(NOT DEFINED CMAKE_C_COMPILER)
   endif()
 endif()
 
-if(APPLE)
+if(TARGET_IOS)
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "" FORCE)
+  endif()
+elseif(APPLE)
   # CMAKE_OSX_ARCHITECTURES is normally EMPTY here (the build targets the host
   # arch), so an arm64 Mac used to fall into the 10.13 (Intel) floor and ld
   # warned that the brew-gcc aarch64 runtime libs and the generated .s objects
@@ -131,7 +140,12 @@ set(ROMID "ntsc-final" CACHE STRING "ROM id: ntsc-final (US), pal-final (EU), jp
 # ----------------------------------------------------------------------------
 # Target arch / platform
 # ----------------------------------------------------------------------------
-target_architecture(TARGET_ARCH)
+if(TARGET_IOS)
+  # target_architecture() returns an empty string for the Xcode cross-compile.
+  set(TARGET_ARCH "aarch64")
+else()
+  target_architecture(TARGET_ARCH)
+endif()
 if(TARGET_ARCH MATCHES "64")
   set(TARGET_IS_64BIT TRUE)
 else()
@@ -148,7 +162,11 @@ message(STATUS "Target arch: ${TARGET_ARCH} (64bit=${TARGET_IS_64BIT})")
 # overlaps 16 TiB). Fed to the compiler (-DPORT_ADDR_BASE) and to
 # scripts/gen_macho_syms.py --base for the romassets absolute symbols, so the
 # cart pairing (romdata.c CART_HOST vs romassets_*.s values) agrees.
-if(APPLE AND TARGET_ARCH MATCHES "^aarch64$")
+if(TARGET_IOS)
+  # The base verified on an iPhone by probe/. 16 TiB is outside the address
+  # space iOS gives an app without the extended-addressing entitlement.
+  set(PORT_ADDR_BASE 0x300000000 CACHE STRING "Host base of the N64 address window (iOS)")
+elseif(APPLE AND TARGET_ARCH MATCHES "^aarch64$")
   set(PORT_ADDR_BASE 0x100000000000 CACHE STRING "Host base of the N64 address window (arm64 macOS)")
 else()
   set(PORT_ADDR_BASE 0x0 CACHE STRING "Host base of the N64 address window")
@@ -156,6 +174,8 @@ endif()
 
 if(WIN32)
   set(TARGET_OS "windows")
+elseif(TARGET_IOS)
+  set(TARGET_OS "ios")
 elseif(APPLE)
   set(TARGET_OS "osx")
 elseif(UNIX)
@@ -241,8 +261,11 @@ configure_file(
 # bin/../include) and generate an absolute-path include.
 get_filename_component(_PORT_GCC_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
 if(APPLE)
+  if(TARGET_IOS)
+    set(_PORT_SDK_ARGS --sdk iphoneos)
+  endif()
   execute_process(
-    COMMAND xcrun --show-sdk-path
+    COMMAND xcrun ${_PORT_SDK_ARGS} --show-sdk-path
     OUTPUT_VARIABLE _PORT_MACOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
   if(NOT _PORT_MACOS_SDK)
@@ -299,6 +322,32 @@ endif()
 configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/hoststddef.h.in"
   "${CMAKE_BINARY_DIR}/port/include/hoststddef.h" @ONLY)
+
+# ----------------------------------------------------------------------------
+# Vendored dependencies (iOS)
+# ----------------------------------------------------------------------------
+# Keep this above every add_definitions/add_compile_options/include_directories
+# call. FetchContent subdirectories inherit those, and SDL2 fails to compile
+# against the decomp's limits.h, string.h and stdlib.h.
+if(TARGET_IOS)
+  include(FetchContent)
+  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  set(SDL_TEST OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(SDL2
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG release-2.30.9
+    GIT_SHALLOW TRUE)
+  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(ZLIBSRC
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(SDL2 ZLIBSRC)
+
+  # The SDK's fortified strcpy macros break the declarations in src/str.h.
+  add_definitions(-D_FORTIFY_SOURCE=0)
+endif()
 
 # ----------------------------------------------------------------------------
 # Compiler definitions & flags
@@ -412,7 +461,16 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>)
 if(NOT MINGW)
   # GCC-only flags: the macOS default compiler is Apple clang (via the
   # /usr/bin/gcc c99 shim), which rejects both of these.
-  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    # Clang has no -fplan9-extensions. -fms-extensions embeds the base struct
+    # but does not convert a derived pointer to its base. The base is always
+    # the first member, so the pointer value is right and only the type check
+    # needs relaxing.
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:C>:-fms-extensions>
+      $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types>
+      $<$<COMPILE_LANGUAGE:C>:-Wno-microsoft-anon-tag>)
+  elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_compile_options($<$<COMPILE_LANGUAGE:C>:-fplan9-extensions>)
     # GCC 14 promoted several long-standing C leniencies to hard errors
     # (int<->pointer for a known prototype, incompatible-pointer arg types,
@@ -484,7 +542,7 @@ endif()
 # port/shim first: PC-only shadow headers (bondtypes.h, bondconstants.h,
 # PR/gbi.h) that fix N64-compiler assumptions without touching src/ or
 # include/. Inert in the N64 build (its Makefile never sees port/shim).
-include_directories(
+set(PORT_INCLUDE_DIRS
   "${CMAKE_SOURCE_DIR}/port/shim"
   "${CMAKE_SOURCE_DIR}"
   "${CMAKE_SOURCE_DIR}/include"
@@ -497,21 +555,28 @@ include_directories(
   "${CMAKE_SOURCE_DIR}/port/include"
   "${CMAKE_BINARY_DIR}/port/include"
 )
+include_directories(${PORT_INCLUDE_DIRS})
 
 # ----------------------------------------------------------------------------
 # Dependencies: SDL2, zlib, OpenGL
 # ----------------------------------------------------------------------------
 set(LIBS "")
 
-find_package(SDL2 REQUIRED)
-include_directories(SYSTEM "${SDL2_INCLUDE_DIR}")
-list(APPEND LIBS "${SDL2_LIBRARY}")
+if(TARGET_IOS)
+  include_directories(SYSTEM "${zlibsrc_SOURCE_DIR}" "${zlibsrc_BINARY_DIR}")
+  set(ZLIB_INCLUDE_DIR "${zlibsrc_SOURCE_DIR}")
+  list(APPEND LIBS SDL2-static SDL2main zlibstatic)
+else()
+  find_package(SDL2 REQUIRED)
+  include_directories(SYSTEM "${SDL2_INCLUDE_DIR}")
+  list(APPEND LIBS "${SDL2_LIBRARY}")
 
-find_package(ZLIB REQUIRED)
-if(ZLIB_INCLUDE_DIR)
-  include_directories(SYSTEM "${ZLIB_INCLUDE_DIR}")
+  find_package(ZLIB REQUIRED)
+  if(ZLIB_INCLUDE_DIR)
+    include_directories(SYSTEM "${ZLIB_INCLUDE_DIR}")
+  endif()
+  list(APPEND LIBS "${ZLIB_LIBRARY}")
 endif()
-list(APPEND LIBS "${ZLIB_LIBRARY}")
 
 # Real <zlib.h> for port/src/rzdecomp.c (which backs decompressdata() with real
 # zlib). The game's own src/game/zlib.h sits on the -I path and shadows a plain
@@ -533,6 +598,8 @@ configure_file(
 if(NOT GL_LIBRARY)
   if(WIN32)
     set(GL_LIBRARY opengl32)
+  elseif(TARGET_IOS)
+    set(GL_LIBRARY "-framework OpenGLES")
   elseif(APPLE)
     set(GL_LIBRARY "-framework OpenGL")
   else()
@@ -679,6 +746,7 @@ if(APPLE)
     OUTPUT "${SRC_DRAM_SYMS_EXPANDED}"
     COMMAND "${CMAKE_C_COMPILER}" "-E"
             "-I${CMAKE_SOURCE_DIR}/port/include"
+            "-DPORT_ADDR_BASE=${PORT_ADDR_BASE}"
             ${_dram_syms_pp_def}
             "${SRC_DRAM_SYMS_INPUT}"
             "-o" "${SRC_DRAM_SYMS_EXPANDED}"
@@ -892,7 +960,44 @@ set(BIN_NAME "ge007${BIN_REGION}.${TARGET_ARCH}")
 # (which calls the real skyRender, then draws an XBLA level backdrop if one is installed)
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/game/lv.c" PROPERTIES COMPILE_DEFINITIONS "skyRender=portSkyRenderHook")
 
-add_executable(ge007 ${SRC})
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # libc++ rejects the decomp's stddef.h, math.h and limits.h, so the C++
+  # files need the system headers first. The Xcode generator cannot order
+  # include paths per source file, so they are a separate target.
+  list(REMOVE_ITEM SRC ${SRC_PORT_CXX})
+  set(SRC_CXX ${SRC_PORT_CXX} ${SRC_FAST3D})
+  list(FILTER SRC_CXX INCLUDE REGEX "\\.cpp$")
+  list(FILTER SRC EXCLUDE REGEX "/port/fast3d/.*\\.cpp$")
+  add_library(port_cxx STATIC ${SRC_CXX})
+  set_property(TARGET port_cxx PROPERTY INCLUDE_DIRECTORIES)
+  foreach(_d IN LISTS PORT_INCLUDE_DIRS)
+    target_compile_options(port_cxx PRIVATE "-idirafter${_d}")
+  endforeach()
+  if(SDL2_INCLUDE_DIR)
+    target_include_directories(port_cxx SYSTEM PRIVATE "${SDL2_INCLUDE_DIR}")
+  endif()
+  target_include_directories(port_cxx SYSTEM PRIVATE "${ZLIB_INCLUDE_DIR}")
+  target_link_libraries(port_cxx PRIVATE ${LIBS})
+  list(PREPEND LIBS port_cxx)
+endif()
+
+if(TARGET_IOS)
+  set(PORT_IOS_BUNDLE_ID "dev.project516.goldeneye" CACHE STRING "iOS bundle identifier")
+  configure_file(
+    "${CMAKE_SOURCE_DIR}/port/ios/Info.plist.in"
+    "${CMAKE_BINARY_DIR}/port/ios/Info.plist" @ONLY)
+  add_executable(ge007 MACOSX_BUNDLE ${SRC})
+  set(BIN_NAME "GoldenEye")
+  # SideStore signs the app on the device.
+  set_target_properties(ge007 PROPERTIES
+    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_BINARY_DIR}/port/ios/Info.plist"
+    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${PORT_IOS_BUNDLE_ID}"
+    XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
+    XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
+    XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2")
+else()
+  add_executable(ge007 ${SRC})
+endif()
 target_link_libraries(ge007 ${LIBS})
 if(GE_ONLINE)
   # #include <enet/enet.h> in the net layer (port/include is already on the

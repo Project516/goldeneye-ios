@@ -56,6 +56,11 @@
 #endif
 #endif
 
+/* Game-thread stacks on iOS. This offset is inside the range probe/ verified on
+ * a device; 0xA0000000 is close to the top of an iOS app's address space. */
+#define PORT_IOS_STACK_OFF  0x20000000ULL
+#define PORT_IOS_STACK_SIZE (64ULL << 20)
+
 /* Size of the N64 address space. */
 #define PORT_ADDR_WINDOW (1ULL << 32)
 

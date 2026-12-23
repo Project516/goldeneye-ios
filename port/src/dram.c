@@ -71,6 +71,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(PLATFORM_IOS)
+#include <mach/mach.h>
+#endif
 #endif
 
 #define DRAM_V1_BASE   PORT_DRAM_V1_BASE /* s32-safe "virtual" view (portaddr.h) */
@@ -129,6 +132,29 @@ void *dramReserve(void)
     ((volatile char *)v1)[0] = 0;
 
     CloseHandle(hSec);
+    return v1;
+#elif defined(PLATFORM_IOS)
+    /* The iOS sandbox blocks shm_open, so vm_remap shares the pages instead. */
+    void *v1 = mmap((void *)DRAM_V1_BASE, DRAM_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (v1 != (void *)DRAM_V1_BASE) {
+        sysFatalError("dram: could not map DRAM at %p", (void *)DRAM_V1_BASE);
+    }
+    vm_address_t v2 = (vm_address_t)DRAM_K0_BASE;
+    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
+    kern_return_t kr = vm_remap(mach_task_self(), &v2, DRAM_SIZE, 0,
+                                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                mach_task_self(), (vm_address_t)v1, FALSE,
+                                &cur, &max, VM_INHERIT_SHARE);
+    if (kr != KERN_SUCCESS || v2 != (vm_address_t)DRAM_K0_BASE) {
+        sysFatalError("dram: could not map KSEG0 mirror at %p (kr %d)",
+                      (void *)DRAM_K0_BASE, kr);
+    }
+    ((volatile char *)v1)[0] = 0x5A;
+    if (((volatile char *)v2)[0] != 0x5A) {
+        sysFatalError("dram: V1/V2 views do not share a backing store");
+    }
+    ((volatile char *)v1)[0] = 0;
     return v1;
 #else
     /* One shared file descriptor + two MAP_SHARED mmaps = one backing store,

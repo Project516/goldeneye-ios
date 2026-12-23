@@ -32,7 +32,7 @@
    * GCC 14 makes the implicit declaration a hard error. */
   extern void abort(void);
   extern void exit(int status);
-  #if defined(PLATFORM_MACOS)
+  #if defined(PLATFORM_DARWIN)
     #include <mach-o/dyld.h> /* _dyld_get_image_header, _NSGetExecutablePath */
   #endif
 #endif
@@ -83,7 +83,7 @@ uintptr_t sysImageBase(void)
 {
 #if defined(PLATFORM_WINDOWS)
     return (uintptr_t)GetModuleHandleW(NULL);
-#elif defined(PLATFORM_MACOS)
+#elif defined(PLATFORM_DARWIN)
     /* The mach_header of the main image == its load address. Unlike Windows
      * there is no fixed base: arm64 is PIE-only (and `-image_base` is ignored),
      * so this is 0x1_0000_0000 + a per-run ASLR slide. M1's image-relative
@@ -101,7 +101,13 @@ uintptr_t sysImageBase(void)
 static void getExeDir(char *buf, size_t buflen)
 {
     buf[0] = 0;
-#if defined(PLATFORM_MACOS)
+#if defined(PLATFORM_IOS)
+    /* The app bundle is read-only. Documents is the folder the Files app shows,
+     * so the ROM, saves, config and logs all live there. */
+    const char *home = getenv("HOME");
+    snprintf(buf, buflen, "%s/Documents", home ? home : ".");
+    mkdir(buf, 0755);
+#elif defined(PLATFORM_MACOS)
     uint32_t n = (uint32_t)buflen;
     if (_NSGetExecutablePath(buf, &n) == 0) {
         char *slash = strrchr(buf, '/');
@@ -614,6 +620,22 @@ void sysCpuRelax(void)
 
 static char exeDir[512] = ".";
 
+#if defined(PLATFORM_IOS)
+/* Written before UIApplicationMain. If this file exists and ge007.log does not,
+ * the app failed between the constructors and main(). */
+PD_CONSTRUCTOR static void iosBootMarker(void)
+{
+    char docs[900], path[1024];
+    getExeDir(docs, sizeof(docs));
+    snprintf(path, sizeof(path), "%s/ge007-boot.txt", docs);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "constructors ran, build %s\ndocuments=%s\n", GE007_VERSION_HASH, docs);
+        fclose(f);
+    }
+}
+#endif
+
 const char *sysGetExeDir(void)
 {
 #if defined(PLATFORM_WINDOWS)
@@ -697,6 +719,14 @@ const char *sysResolvePath(const char *path)
          * which only knew the CWD-relative path — silently failed to write.
          * Prefer CWD data/ (dev/repo workflow), else exe-dir data/, and
          * create the directory best-effort so first-run writes don't fail. */
+#if defined(PLATFORM_IOS)
+        {
+            char docs[900];
+            getExeDir(docs, sizeof(docs));
+            snprintf(out, sizeof(out), "%s/%s", docs, path + 3);
+            return out;
+        }
+#endif
         if (access("data", F_OK) == 0)
             snprintf(out, sizeof(out), "data/%s", path + 3);
         else {

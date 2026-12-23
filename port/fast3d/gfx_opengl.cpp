@@ -73,6 +73,23 @@ static int gl_glsl_version = 130;
 static char gl_glsl_version_str[16] = "130";
 static GLenum gl_mirror_clamp = GL_MIRROR_CLAMP_TO_EDGE;
 static bool gl_es = false;
+
+// The framebuffer that is the screen. SDL draws iOS windows through an FBO of
+// its own, so there it is not 0 and has a color attachment, not a back buffer.
+static GLuint gl_window_fbo = 0;
+
+static void gfx_opengl_bind_framebuffer(GLenum target, GLuint fbo) {
+    glad_glBindFramebuffer(target, fbo ? fbo : gl_window_fbo);
+}
+
+static void gfx_opengl_read_buffer(GLenum src) {
+    glad_glReadBuffer(gl_window_fbo && src != GL_NONE ? GL_COLOR_ATTACHMENT0 : src);
+}
+
+#undef glBindFramebuffer
+#define glBindFramebuffer gfx_opengl_bind_framebuffer
+#undef glReadBuffer
+#define glReadBuffer gfx_opengl_read_buffer
 extern int gfx_rdp_affine;   /* D540: defined in gfx_pc.cpp */
 extern int gfx_fog_vertex;   /* D540: defined in gfx_pc.cpp */
 static bool gl_core_profile = false;
@@ -1354,6 +1371,11 @@ static void gfx_opengl_init(void) {
     }
     glDepthFunc(GL_LEQUAL);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    GLint window_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &window_fbo);
+    gl_window_fbo = (GLuint)window_fbo;
+    sysLogPrintf(LOG_NOTE, "GL: window framebuffer is %u", gl_window_fbo);
 
     framebuffers.resize(1); // for the default screen buffer
 }
