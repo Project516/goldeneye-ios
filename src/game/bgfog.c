@@ -10,6 +10,9 @@
 #ifdef PORT
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1090: co-op solo-stage environment */
+#endif
 #endif
 
 /**
@@ -280,6 +283,79 @@ f32 fogGetScaledFarFogIntensitySquared(void)
 }
 
 
+#ifdef PORT
+/* D466 (#125): AUTHORED-distance copy of the fog state -- what the two
+ * g_Scaled*FarFogIntensity globals, and the far clip distance, would be at
+ * Video.DrawDistance = 100%. Computed in fogLoadCurrentEnvironment with the
+ * exact original math from the unscaled Visibility.FarFog, and STORED (never
+ * derived from zfar / the multiplier), so a live F10 DrawDistance change
+ * cannot desync it. Gameplay readers use these; rendering keeps the extended
+ * values above. */
+static f32 g_PortAuthoredFarFog = 10000.0f;
+static f32 g_PortAuthoredScaledFarFogIntensity = FLT_MAX;
+static f32 g_PortAuthoredScaledDifferenceFromFarFogIntensity = 0.0f;
+
+/* Unscaled far clip distance (before the level visibility-scale division). */
+float portD466AuthoredFar(void)
+{
+    return g_PortAuthoredFarFog;
+}
+
+float portFogScaledFarFogIntensitySquaredGameplay(void)
+{
+    extern int portD466Active(void);
+    if (!portD466Active()) {
+        return fogGetScaledFarFogIntensitySquared();
+    }
+    return g_PortAuthoredScaledFarFogIntensity * g_PortAuthoredScaledFarFogIntensity;
+}
+
+/* fogPositionIsVisibleThroughFog() with the authored far intensity. */
+int portFogPositionVisibleGameplay(float *pos3, float range)
+{
+    extern int portD466Active(void);
+    coord3d sp24;
+    f32 ff;
+    coord3d *player_pos;
+    Mtxf *player_mtx;
+
+    if (!portD466Active()) {
+        return fogPositionIsVisibleThroughFog((coord3d *) pos3, range);
+    }
+
+    if (g_FogSkyIsEnabled == 0)
+    {
+        return 1;
+    }
+
+    player_pos = bondviewGetCurrentPlayersPosition();
+    player_mtx = camGetWorldToScreenMtxf();
+
+    sp24.f[0] = pos3[0] - player_pos->f[0];
+    sp24.f[1] = pos3[1] - player_pos->f[1];
+    sp24.f[2] = pos3[2] - player_pos->f[2];
+
+    ff = (((sp24.f[0] * player_mtx->m[0][0]) + (sp24.f[1] * player_mtx->m[0][1]) + (sp24.f[2] * player_mtx->m[0][2])));
+
+    if (ff > (g_PortAuthoredScaledFarFogIntensity + range))
+    {
+        return 0;
+    }
+
+    return 1;
+}
+#endif
+
+
+#ifdef PORT
+/* D540: Video.FogDistance helpers (port rendering option, like D218's draw
+ * distance; game logic unchanged -- identity at the defaults). */
+extern f32 portDrawDistanceMultiplier(void);
+extern f32 portFogDistanceMultiplier(void);
+static EnvironmentRecord *s_portFogEnv = NULL;   /* last env loaded, for live re-apply */
+static f32 s_portFogDD, s_portFogFM;              /* multipliers it was built with */
+#endif
+
 /**
  * Address 0x7F0BA758.
 */
@@ -291,6 +367,9 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
     f32 temp_f0;
     f32 sp20; // 32
     f32 sp1C; // 28
+#ifdef PORT
+    f32 scaledFarFog; // D218: Video.DrawDistance -- see fogLoadCurrentEnvironment body
+#endif
 #ifdef DEBUG
     f32 fmin; // hoisted to global
     f32 fmax; // hoisted to global
@@ -302,7 +381,32 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
     assert(fmax <= 1.0F);
 #endif
 
+#ifdef PORT
+    /* D218: Video.DrawDistance -- fogLoadCurrentEnvironment is the single
+     * point where a level's authored Visibility.FarFog becomes the actual
+     * runtime far-clip/fog distance (both viSetZRange's far plane and the
+     * fog-blend math just below use it), so scaling it here keeps the two
+     * consistent. Read arg0->Visibility.FarFog into a local instead of
+     * mutating the record -- EnvironmentRecord data is shared/reloaded, not
+     * a per-frame copy. Identity at DrawDistance=100/DrawDistanceAutoFov's
+     * FovScale=100 default. */
+    {
+        /* D540: the far clip follows FOG distance, capped by Draw distance:
+         * beyond the fog's end everything is solid fog, so a further clip
+         * shows nothing -- but it pushed the authored per-mille fog positions
+         * so close to 1000 that the s32 rounding pulled the fog visibly in
+         * (Cradle's distant truss fogged out vs 1964 at Draw 2.5x; exact at
+         * Draw 1.0x). At Fog 1.0x the clip is the authored far: exact N64 at
+         * any Draw distance. Draw distance still scales prop draw distance
+         * (propobj.c) and the room pool within that clip. */
+        f32 clipMult = portFogDistanceMultiplier();
+        if (clipMult > portDrawDistanceMultiplier()) clipMult = portDrawDistanceMultiplier();
+        scaledFarFog = arg0->Visibility.FarFog * clipMult;
+    }
+    viSetZRange(arg0->Visibility.BlendMultiplier, scaledFarFog);
+#else
     viSetZRange(arg0->Visibility.BlendMultiplier, arg0->Visibility.FarFog);
+#endif
     viGetZRange(&zrange);
 
     temp_f0 = bgGetLevelVisibilityScale();
@@ -314,10 +418,23 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
 
     g_ScaledFarFogIntensity = ((zrange[1] - zrange[0]) *  g_FarFogIntensity) + zrange[0];
     g_ScaledDifferenceFromFarFogIntensity = ((zrange[1] - zrange[0]) * g_DifferenceFromFarFogIntensity) + zrange[0];
+#ifdef PORT
+    /* D466: same math from the authored (unscaled) far value. zrange[0]
+     * (znear / scale) does not depend on Video.DrawDistance. */
+    g_PortAuthoredFarFog = arg0->Visibility.FarFog;
+    g_PortAuthoredScaledFarFogIntensity = (((arg0->Visibility.FarFog / temp_f0) - zrange[0]) * g_FarFogIntensity) + zrange[0];
+    g_PortAuthoredScaledDifferenceFromFarFogIntensity = (((arg0->Visibility.FarFog / temp_f0) - zrange[0]) * g_DifferenceFromFarFogIntensity) + zrange[0];
+#endif
 
     g_CurFogDetails.g_CurFogDetails = (arg0->Visibility.BlendMultiplier / temp_f0);
     pk0 = g_CurFogDetails.g_CurFogDetails;
+#ifdef PORT
+    /* D218: keep the fog-blend distance consistent with the scaled far
+     * clip plane set above, instead of the level's raw authored FarFog. */
+    g_CurFogDetails.scaled_far_fog_dist = (scaledFarFog / temp_f0);
+#else
     g_CurFogDetails.scaled_far_fog_dist = (arg0->Visibility.FarFog / temp_f0);
+#endif
     pk4 = g_CurFogDetails.scaled_far_fog_dist;
 
     // numerator is constant 128.0f
@@ -329,6 +446,12 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
 
     g_CurrentEnvironment.DifferenceFromFarIntensity = (s32) arg0->Fog.DifferenceFromFarIntensity;
     g_CurrentEnvironment.FarIntensity = arg0->Fog.FarIntensity;
+#ifdef PORT
+    /* D540: remember the env + multipliers for the live re-apply below. */
+    s_portFogEnv = arg0;
+    s_portFogDD = portDrawDistanceMultiplier();
+    s_portFogFM = portFogDistanceMultiplier();
+#endif
     g_CurrentEnvironment.Red = arg0->Sky.Red;
     g_CurrentEnvironment.Green = arg0->Sky.Green;
     g_CurrentEnvironment.Blue = arg0->Sky.Blue;
@@ -420,13 +543,26 @@ void fogLoadLevelEnvironment(s32 level_id, s32 arg1)
 
     num_players = getPlayerCount();
 
+#ifdef GE_ONLINE
+    /* D1090: a co-op load of a solo stage uses the solo setup (D1072 H1), so it
+     * takes the solo environment too -- not the stage's 2P row or the generic
+     * 2P (Id 200) fallback */
+    if (num_players == 1 || (netCoopActive() && netCoopStageIsCampaign(level_id)))
+#else
     if (num_players == 1)
+#endif
     {
         num_players = 0;
     }
 
     g_ScaledFarFogIntensity = FLT_MAX;
     g_ScaledDifferenceFromFarFogIntensity = 0.0f;
+#ifdef PORT
+    g_PortAuthoredScaledFarFogIntensity = FLT_MAX;
+    g_PortAuthoredScaledDifferenceFromFarFogIntensity = 0.0f;
+    g_PortAuthoredFarFog = 10000.0f;
+    s_portFogEnv = NULL;   /* D540: no live re-apply until this level's env loads */
+#endif
 
     if (arg1)
     {
@@ -526,9 +662,49 @@ void fogLoadLevelEnvironment(s32 level_id, s32 arg1)
  * Switch to next Environment.
  * @param isTransition: Usually 0 for instant switch or 1 to transition gradually
  */
+#ifdef PORT
+/* D1011 (XBLA release fog, Dab gebeanstage.c:3783 envGetTransition): the share of the fade from the level's main
+ * environment to its second sky (Facility's gas cloud), kept so the release fog can close in by it. 0 until a
+ * switch is asked for; tied to the environment it was set for, so a new level starts at 0. */
+static f32 s_portSkyFrac;
+static EnvironmentRecord *s_portSkyFor;
+
+int portFogTransition(float *frac, float *farRatio, unsigned char torgb[3])
+{
+    /* GE_XBFOGFRAC=<0..1>: dev override, holds the fade at that share (a test without the gas) */
+    static f32 devFrac = -1.0f;
+    f32 fr;
+
+    if (devFrac < 0.0f)
+    {
+        const char *e = getenv("GE_XBFOGFRAC");
+        devFrac = e ? (f32)atof(e) : 0.0f;
+    }
+    fr = devFrac > 0.0f ? devFrac : ((s_portSkyFor != NULL && s_portSkyFor == g_EnvironmentMainp) ? s_portSkyFrac : 0.0f);
+
+    if (fr <= 0.0f || g_EnvironmentAltp == NULL || g_EnvironmentMainp == NULL || g_EnvironmentMainp->Visibility.FarFog <= 0.0f)
+    {
+        return 0;
+    }
+
+    *frac = fr;
+    *farRatio = (f32)g_EnvironmentAltp->Visibility.FarFog / (f32)g_EnvironmentMainp->Visibility.FarFog;
+    torgb[0] = g_EnvironmentAltp->Sky.Red;
+    torgb[1] = g_EnvironmentAltp->Sky.Green;
+    torgb[2] = g_EnvironmentAltp->Sky.Blue;
+
+    return 1;
+}
+#endif
+
 void fogSwitchToSolosky2(f32 arg0)
 {
     static EnvironmentRecord static_envr;
+
+#ifdef PORT
+    s_portSkyFrac = arg0;
+    s_portSkyFor = g_EnvironmentMainp;
+#endif
 
     static_envr = *g_EnvironmentMainp;
 
@@ -589,6 +765,17 @@ Gfx *fogSetRenderFogColor(Gfx *gdl, s32 arg1)
         return gdl;
     }
 
+#ifdef PORT
+    /* D540: Draw distance / Fog distance apply live (they used to wait for
+     * the next level load): rebuild the fog state from the same environment
+     * on the game thread when either multiplier changed. */
+    if (s_portFogEnv != NULL &&
+        (portDrawDistanceMultiplier() != s_portFogDD || portFogDistanceMultiplier() != s_portFogFM))
+    {
+        fogLoadCurrentEnvironment(s_portFogEnv);
+    }
+#endif
+
     // note: both branches are exactly the same.
     // maybe one has debug code?
     if (arg1)
@@ -601,6 +788,22 @@ Gfx *fogSetRenderFogColor(Gfx *gdl, s32 arg1)
         gDPSetFogColor(gdl++, g_CurrentEnvironment.Red, g_CurrentEnvironment.Green, g_CurrentEnvironment.Blue, 0xff);
         gSPFogPosition(gdl++, g_CurrentEnvironment.DifferenceFromFarIntensity, g_CurrentEnvironment.FarIntensity);
     }
+
+#ifdef PORT
+    /* D918 (Dab env.c:523, gebeanStageFogFactor): on an XBLA stage whose far
+     * is raised (D909), the same fog for the level's own far, as floats.
+     * Returns gdl unchanged everywhere else. */
+    {
+        extern void *portXblaRoomsFogLine(void *gdl, int min, int max);
+        gdl = (Gfx *)portXblaRoomsFogLine(gdl, g_CurrentEnvironment.DifferenceFromFarIntensity, g_CurrentEnvironment.FarIntensity);
+    }
+    /* D1006: an XBLA HD stage is fogged as the release fogs it (colour + linear
+     * line, Dab gebeanStageFog); overrides the two above. Unchanged elsewhere. */
+    {
+        extern void *portXblaFogApply(void *gdl);
+        gdl = (Gfx *)portXblaFogApply(gdl);
+    }
+#endif
 
     gSPSetGeometryMode(gdl++, G_FOG);
     gDPSetAlphaDither(gdl++, G_AD_NOISE);
@@ -678,6 +881,24 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
     {
         return 2; // Prop is behind the camera
     }
+
+#ifdef PORT
+    /* D1006: props and chrs share an XBLA HD stage's release fog (Dab gebeanStageObjFog) */
+    {
+        extern int portXblaFogObj(float zDepth, float *frac, float rgbf[3]);
+        float frac, rgbf[3];
+        s32 r = portXblaFogObj(prop->zDepth, &frac, rgbf);
+
+        if (r >= 0)
+        {
+            color->rgba[0] = rgbf[0];
+            color->rgba[1] = rgbf[1];
+            color->rgba[2] = rgbf[2];
+            color->rgba[3] = frac;
+            return r;
+        }
+    }
+#endif
 
     color->rgba[0] = (f32) g_CurrentEnvironment.Red / 255.0f;
     color->rgba[1] = (f32) g_CurrentEnvironment.Green / 255.0f;

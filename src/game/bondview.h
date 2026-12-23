@@ -197,7 +197,17 @@ struct hand
   f32 field_A3C;
   f32 field_A40;
   ALSoundState * audioHandle;
+#ifdef PORT
+  /* D208 (D3x ABI/layout): field_A48 is used as a second ALSoundState* sound-
+   * handle slot (gunfire.c:3186-3200 pass &field_A48 to sndPlaySfx, which
+   * stores an 8-byte pointer through it as pendingState->link.next). As s32
+   * that 8-byte write tears into field_A4C and the player fire sound goes
+   * permanently silent mid-firefight. hands[] is runtime-only (never ROM-
+   * serialized), so widening to pointer width is layout-safe. */
+  ALSoundState * field_A48;
+#else
   s32 field_A48;
+#endif
   s32 field_A4C;
   s32 field_A50;
   BeamRecord weapon_beam;
@@ -359,11 +369,20 @@ struct player
    * Used as parameter to gbi macro.
    * Offset 0x005c.
    */
+#ifdef PORT
+  /* D457: host matrix pointers (dynAllocateMatrix), were s32. */
+  Mtx *field_5C;
+
+  /* 0x0060 */ Mtx *field_60;
+  /* 0x0064 */ Mtxf *field_64;
+  /* 0x0068 */ Mtxf *field_68;
+#else
   s32 field_5C;
 
   /* 0x0060 */ s32 field_60;
   /* 0x0064 */ s32 field_64;
   /* 0x0068 */ s32 field_68;
+#endif
 
   /**
    * Collision / clipping related.
@@ -1201,8 +1220,13 @@ struct player
   Mtxf* viewtoworldmtxf;
   Mtx* projmatrix;
   Mtxf* projmatrixf;
+#ifdef PORT
+  Mtx *field_10E0; // ptr (D457: was s32)
+  LookAt *field_10E4; // ptr (D457: was s32)
+#else
   s32 field_10E0; // ptr
   s32 field_10E4; // ptr
+#endif
   Mtxf* field_10E8;
   Mtxf* field_10EC;
   f32 c_scalelod60; // canonical name
@@ -2350,8 +2374,13 @@ struct player
   s16 registeredroom;
   f32 field_2A08;
   f32 field_2A0C;
+#ifdef PORT
+  char *ptr_text_first_mp_award;
+  char *ptr_text_second_mp_award;
+#else
   s32 ptr_text_first_mp_award;
   s32 ptr_text_second_mp_award;
+#endif
   coord3d field_2A18[2];
   s32 field_2A30;
   s32 field_2A34;
@@ -2689,18 +2718,14 @@ extern s32 status_bar_text_buffer_index;
 //D:8003689C
 extern s32 display_statusbar;
 //D:800368A0
-/* D197: assigned from real font pointers (bondview2.c) and used as pointers
- * (the BONDVIEW_*_FONTTABLE macros feed textMeasure/textRender). s32 truncates
- * them on PC. These are plain BSS globals, not ROM-serialized, so nothing
- * depends on their width and widening is safe. */
 #ifdef PORT
-extern void *copy_1stfonttable;
+extern struct font *copy_1stfonttable;
 #else
 extern s32 copy_1stfonttable;
 #endif
 //D:800368A4
 #ifdef PORT
-extern void *copy_2ndfonttable;
+extern struct fontchar *copy_2ndfonttable;
 #else
 extern s32 copy_2ndfonttable;
 #endif
@@ -2821,11 +2846,7 @@ void jp_hudmsgBottomShow(char *string);
 #define HUDMESSAGEBOTTOM hudmsgBottomShow
 void hudmsgBottomShow(char *string);
 #ifdef PORT
-/* D197: both arguments are font pointers (bondview2.c passes
- * ptrFontZurichBoldChars / ptrFontZurichBold), stored straight into
- * copy_2ndfonttable / copy_1stfonttable. Declaring them s32 truncates the
- * pointers at the call. */
-void setFontTables(void *arg0, void *arg1);
+void setFontTables(struct fontchar *arg0, struct font *arg1);
 #else
 void setFontTables(s32 arg0, s32 arg1);
 #endif
@@ -2875,8 +2896,13 @@ f32 bondviewGetPlayerYawRadians(void);
 Mtxf *camGetWorldToScreenMtxf(void);
 void transformAndNormalizeByLength2Dto3D(struct coord2d *in, coord3d *out, f32 value);
 void bondviewTransformManyPosToViewMatrix(RenderPosView *arg0, s32 arg1);
+#ifdef PORT
+LookAt *sub_GAME_7F078474(void);
+Mtx *get_BONDdata_field_10E0(void);
+#else
 s32 sub_GAME_7F078474(void);
 s32 get_BONDdata_field_10E0(void);
+#endif
 Mtx *currentPlayerGetProjectionMatrix(void);
 Gfx *bondviewRenderProp(PropRecord *arg0, Gfx *arg1, s32 arg2);
 f32 getPlayer_c_lodscalez(void);

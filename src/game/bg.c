@@ -1,7 +1,4 @@
 #include <ultra64.h>
-#ifdef PORT
-#include "n64mem.h"   /* PORT_PTRADD */
-#endif
 #include <PR/os.h>
 #include <PR/gbi.h>
 #include <gbi_extension.h>
@@ -10,12 +7,26 @@
 #include <fr.h>
 #include <memp.h>
 #include "bg.h"
+#include "lightfixture.h"
+#if defined(PORT)
+#include "portaddr.h"
+#include "rommod.h"   /* D988: rommodFilePresent (level-geometry presence) */
+#include "system.h"   /* D988: sysLogPrintf (level-geometry guard log) */
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #include "bondview.h"
 #include "chr.h"
 #include "debug_camera.h"
 #include "debugmenu_handler.h"
 #include "decompress.h"
 #include "bgfog.h"
+#ifdef PORT
+#include "drawdistgameplay.h"
+#include "xblarooms.h"
+#include "xblalevelgame.h"
+#endif
 #include "lv.h"
 #include "math_ceil.h"
 #include "matrixmath.h"
@@ -69,7 +80,7 @@ enum GlobalVisOpcode {
 };
 
 extern struct unk_portalstruct table_for_portals[PORTMAX];
-extern s32 ptr_bgdata_offsets;
+extern bg_addr_t ptr_bgdata_offsets;
 extern s32 dword_CODE_bss_8007FF88;
 extern s32 *dword_CODE_bss_8007FF90;
 extern f32 *dword_CODE_bss_8007FF94;
@@ -94,16 +105,10 @@ extern s32 dword_CODE_bss_800815f8;
 
 // bss
 //CODE.bss:8007BF90
-s32 ptr_bg_data;
+bg_addr_t ptr_bg_data; /* D457: host pointer (was s32) */
 
 //CODE.bss:8007BF94
-#ifdef PORT
-/* Holds the loaded stan file pointer, used directly as a StanPrefixRecord*
- * and as the rebase base. An s32 truncates it. */
-void *gptr_stan;
-#else
-s32 gptr_stan;
-#endif
+bg_addr_t gptr_stan; /* D457: host pointer (was s32) */
 
 /**
  * address 8007BF98
@@ -600,6 +605,52 @@ s32 bgGet2dBboxByRoomId(s32 room_id, struct bbox2d *result)
  */
 Gfx *sub_GAME_7F0B3C8C(Gfx *gdl)
 {
+#if defined(PORT)
+    /* TEMP D104/D294: once per frame (this function builds the whole bg DL),
+     * log the drawn-room list with load state + scissor boxes. */
+    {
+        static s32 d104f = 0;
+        static int d104on = -1; /* D302-class cache: once per frame */
+#ifdef PORT
+        /* TEMP D294-BANK: dump memp bank state to find the STAGE overflow. */
+        static int d294b_on = -1;
+        static s32 d294b_lastma = -1;
+        extern s32 g_CurentMaMallocValue;
+        if (d294b_on < 0) d294b_on = getenv("GE_D294BANK") != NULL;
+        if (d294b_on && g_CurentMaMallocValue != d294b_lastma) {
+            d294b_lastma = g_CurentMaMallocValue;
+            d104f = 0; /* restart window on stage change */
+        }
+        if (d294b_on && d104f < 6) {
+            extern MemoryPool g_mempPools[];
+            extern s32 needmemallocation;
+            osSyncPrintf("D294B f=%d STAGE[%p..%p] pos=%p left=%d PERM[%p..%p] pos=%p left=%d needmm=%d\n",
+                d104f, (void*)g_mempPools[MEMPOOL_STAGE].start, (void*)g_mempPools[MEMPOOL_STAGE].end,
+                (void*)g_mempPools[MEMPOOL_STAGE].pos, (s32)(g_mempPools[MEMPOOL_STAGE].end - g_mempPools[MEMPOOL_STAGE].pos),
+                (void*)g_mempPools[MEMPOOL_PERMANENT].start, (void*)g_mempPools[MEMPOOL_PERMANENT].end,
+                (void*)g_mempPools[MEMPOOL_PERMANENT].pos, (s32)(g_mempPools[MEMPOOL_PERMANENT].end - g_mempPools[MEMPOOL_PERMANENT].pos),
+                (int)needmemallocation);
+        }
+#endif
+        if (d104on < 0) d104on = getenv("GE_D104") != NULL;
+        if (d104on && (d104f++ % 30) == 0 && d104f < 240000) {
+            s32 rr;
+            osSyncPrintf("D104 f=%d curRoom=%d roomsDrawn=%d budget=%d :",
+                d104f, (s32)g_CurrentPlayer->curRoomIndex,
+                (s32)g_BgNumberOfRoomsDrawn, (s32)g_RoomLoadBudget);
+            for (rr = 0; rr < g_BgNumberOfRoomsDrawn && rr < 40; rr++) {
+                s32 rid = dword_CODE_bss_8007FFA0[rr].roomid;
+                osSyncPrintf(" r%d(ld=%d %d,%d-%d,%d)", rid,
+                    (s32)g_BgRoomInfo[rid].model_bin_loaded,
+                    (s32)dword_CODE_bss_8007FFA0[rr].bbox.min.x,
+                    (s32)dword_CODE_bss_8007FFA0[rr].bbox.min.y,
+                    (s32)dword_CODE_bss_8007FFA0[rr].bbox.max.x,
+                    (s32)dword_CODE_bss_8007FFA0[rr].bbox.max.y);
+            }
+            osSyncPrintf("\n");
+        }
+    }
+#endif
 #ifdef VERSION_EU
     s16 i;
 #else
@@ -656,28 +707,6 @@ Gfx *sub_GAME_7F0B3C8C(Gfx *gdl)
                 }
  
                 gSPMatrix(gdl++, osVirtualToPhysical((void*)get_BONDdata_field_10E0()), (G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION));
-#ifdef PORT
-                /* TEMP D104: room render-pass geometry-visibility probe. */
-                {
-                    static s32 d104c = 0;
-                    if (getenv("GE_D104") && (d104c++ % 600) == 0 && d104c < 12000) {
-                        s32 rr;
-                        osSyncPrintf("D104 tick=%d curRoom=%d roomsDrawn=%d budget=%d :",
-                            d104c, (s32)g_CurrentPlayer->curRoomIndex,
-                            (s32)g_BgNumberOfRoomsDrawn, (s32)g_RoomLoadBudget);
-                        for (rr = 0; rr < g_BgNumberOfRoomsDrawn && rr < 24; rr++) {
-                            s32 rid = dword_CODE_bss_8007FFA0[rr].roomid;
-                            osSyncPrintf(" r%d(ld=%d %d,%d-%d,%d)", rid,
-                                (s32)g_BgRoomInfo[rid].model_bin_loaded,
-                                (s32)dword_CODE_bss_8007FFA0[rr].bbox.min.x,
-                                (s32)dword_CODE_bss_8007FFA0[rr].bbox.min.y,
-                                (s32)dword_CODE_bss_8007FFA0[rr].bbox.max.x,
-                                (s32)dword_CODE_bss_8007FFA0[rr].bbox.max.y);
-                        }
-                        osSyncPrintf("\n");
-                    }
-                }
-#endif
                 gdl = fogSetRenderFogColor(
                     bgScissorCurrentPlayerViewF(
                         gdl++,
@@ -728,7 +757,76 @@ Gfx *sub_GAME_7F0B3C8C(Gfx *gdl)
  
     if (g_BgNumberOfRoomsDrawn);
     if (dword_CODE_bss_8007FFA0);
- 
+
+#ifdef PORT
+    /* D1205: Game.QoLXluSort -- the translucent pass below orders rooms by
+     * portal depth (unk1), which on big overlapping outdoor rooms (Cradle) is
+     * not distance: a farther room's railings drew over a nearer room's
+     * (counter: ~19 batches a frame at the Cradle spawn). With the option on,
+     * the same per-room body runs farthest room first (room bounds centre vs
+     * the camera, as the D909 XBLA walk measures it). Off: the original loop
+     * below, untouched. Within a room the renderer sorts batches (D1202). */
+    {
+        extern s32 portQoLXluSort;
+        if (portQoLXluSort && g_BgNumberOfRoomsDrawn > 0)
+        {
+            static s32 order[256];   /* >= the draw list (NTSC 204 slots) */
+            static f32 dist[256];
+            struct coord3d *cam = bondviewGetCurrentPlayersPosition();
+            s32 n = g_BgNumberOfRoomsDrawn < 256 ? g_BgNumberOfRoomsDrawn : 256;
+            s32 k;
+
+            for (k = 0; k < n; k++)   /* dist[] is per draw slot */
+            {
+                s32 r = dword_CODE_bss_8007FFA0[k].roomid;
+                /* bounds centre (measured better overall than the nearest point, D1205) */
+                f32 dx = (g_BgRoomInfo[r].minbounds.x + g_BgRoomInfo[r].maxbounds.x) * 0.5f - cam->x;
+                f32 dy = (g_BgRoomInfo[r].minbounds.y + g_BgRoomInfo[r].maxbounds.y) * 0.5f - cam->y;
+                f32 dz = (g_BgRoomInfo[r].minbounds.z + g_BgRoomInfo[r].maxbounds.z) * 0.5f - cam->z;
+                dist[k] = dx * dx + dy * dy + dz * dz;
+            }
+            for (k = 0; k < n; k++)   /* insertion sort of slots, farthest first */
+            {
+                s32 m = k;
+                while (m > 0 && dist[order[m - 1]] < dist[k])
+                {
+                    order[m] = order[m - 1];
+                    m--;
+                }
+                order[m] = k;
+            }
+
+            for (k = 0; k < n; k++)
+            {
+                j = order[k];
+                gSPMatrix(gdl++, osVirtualToPhysical((void*)get_BONDdata_field_10E0()), (G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION));
+                gdl = fogSetRenderFogColor(
+                    bgScissorCurrentPlayerViewF(
+                        gdl++,
+                        dword_CODE_bss_8007FFA0[j].bbox.min.x,
+                        dword_CODE_bss_8007FFA0[j].bbox.min.y,
+                        dword_CODE_bss_8007FFA0[j].bbox.max.x,
+                        dword_CODE_bss_8007FFA0[j].bbox.max.y),
+                    1);
+
+                if (get_debug_do_draw_bg() && sub_GAME_7F0BD8F0())
+                {
+                    gdl = bgRenderRoomSecondary(gdl, dword_CODE_bss_8007FFA0[j].roomid);
+                }
+
+                gSPMatrix(gdl++, osVirtualToPhysical((void*)currentPlayerGetProjectionMatrix()), (G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION));
+                gdl = fogRenderClearFogMode(gdl);
+
+                if (get_debug_do_draw_obj() && sub_GAME_7F0BD8F0())
+                {
+                    gdl = chrpropsRenderPass(gdl, dword_CODE_bss_8007FFA0[j].roomid, 1);
+                }
+            }
+            return gdl;
+        }
+    }
+#endif
+
     for (i = b_max; i >= b_min; i--)
     {
     #ifdef DEBUG
@@ -863,27 +961,62 @@ void load_bg_file(LEVEL_INDEX levelid)
  
     lightFixtureInitTables();
  
-    ptr_bg_data = (s32)header;
-    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) N64_TO_HOST(ptr_bg_data), 0, 0x40);
+    ptr_bg_data = (bg_addr_t)header;
+#ifdef PORT
+    /* D590 mechanism check (GE_D590HDR-gated): prove `header` (a stack array on
+     * the bg-load worker thread) has its low 32 bits inside the D131 image-rel
+     * range [0x40M,0x70M) — i.e. that the dropped PORT_N64PTR re-base was what
+     * remapped this stack address onto the PE image (fault = imagebase +
+     * (low32 - 0x40M)). If low32 is OUTSIDE the window, the D588-class
+     * diagnosis is wrong — stop and report. */
+    if (getenv("GE_D590HDR"))
+    {
+        uint32_t hdr_lo = (uint32_t)(uintptr_t)header;
+        osSyncPrintf("D590HDR header=%p low32=0x%08x in-window=%d\n", (void *)header,
+                     (unsigned)hdr_lo, (unsigned)(hdr_lo >= 0x40000000u && hdr_lo < 0x70000000u));
+    }
+#endif
+#ifdef PORT
+    /* D988: a drop-in mod can ship a level-table row without its geometry
+     * (size-0 bg/stan in the mod's C1 table, no vanilla fallback). A level with
+     * no rooms cannot run -- the positioning/room code (stanBuildRoomData,
+     * sub_GAME_7F0AFB78, the portal loop at bg.c:980) all assume rooms exist --
+     * so instead of SIGSEGV'ing mid-load, log the absent file and abort the
+     * level load cleanly (sysExit). Never fires for a vanilla run (all vanilla
+     * files are non-zero, rommodFilePresent returns true). */
+    if (!rommodFilePresent(levelinfotable[levelentry_index].bg_seg_filename) ||
+        !rommodFilePresent(levelinfotable[levelentry_index].bg_stan_filename))
+    {
+        sysLogPrintf(LOG_ERROR,
+                     "D988: level %d: bg/stan absent "
+                     "('%s'/'%s'); aborting level load",
+                     levelid,
+                     (const char *)levelinfotable[levelentry_index].bg_seg_filename,
+                     (const char *)levelinfotable[levelentry_index].bg_stan_filename);
+        sysExit(1);
+    }
+#endif
+    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) ptr_bg_data, 0, 0x40);
 
     if (((levelid && ptr_bg_data) && levelentry_index));
 
     ptr_bgdata_offsets = ptr_bg_data;
-    ptr_bgdata_room_fileposition_list = (bg_room_data *) BG_SEG_TO_PTR(ptr_bg_data, ((s32 *)N64_TO_HOST(ptr_bg_data))[1]);
+    ptr_bgdata_room_fileposition_list = (bg_room_data *) BG_SEG_TO_PTR(ptr_bg_data, ((s32 *)ptr_bg_data)[1]);
  
     size = (((((u32) ptr_bgdata_room_fileposition_list[1].pPointTableBin) & 0x00ffffff) - 1) | 0xf) + 1;
  
-    ptr_bg_data = (s32) mempAllocBytesInBank(size, 4);
-    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) N64_TO_HOST(ptr_bg_data), 0, size);
+    ptr_bg_data = (bg_addr_t) mempAllocBytesInBank(size, 4);
+    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) ptr_bg_data, 0, size);
  
-#ifdef PORT
-    gptr_stan = _fileNameLoadToBank(levelinfotable[levelentry_index].bg_stan_filename, 2, 0, 4);
-#else
-    gptr_stan = (s32) _fileNameLoadToBank(levelinfotable[levelentry_index].bg_stan_filename, 2, 0, 4);
-#endif
+    gptr_stan = (bg_addr_t) _fileNameLoadToBank(levelinfotable[levelentry_index].bg_stan_filename, 2, 0, 4);
  
-    stanDetermineEOF((struct StanPrefixRecord *) gptr_stan, 0, (u8 *) gptr_stan);
-    stanLoadFile((struct StanPrefixRecord *) gptr_stan);
+    /* D588-class (ABI/pointer-width, §A1): under PORT, ptr_bg_data/gptr_stan are
+     * full-width host bg_addr_t (D457) — PORT_N64PTR here truncated the low 32
+     * bits and re-based them into the image window, so a bg-load worker stack
+     * (or any bank pointer inside the window) faulted. Plain cast: identity
+     * under N64, correct under PORT. */
+    stanDetermineEOF((struct StanPrefixRecord *)gptr_stan, 0, (u8 *)gptr_stan);
+    stanLoadFile((struct StanPrefixRecord *)gptr_stan);
  
     sub_GAME_7F0B4810(levelinfotable[levelentry_index].levelscale);
     setLevelScale(levelinfotable[levelentry_index].levelscale);
@@ -895,15 +1028,15 @@ void load_bg_file(LEVEL_INDEX levelid)
     sub_GAME_7F08976C(mCurrentLevelVisibilityScale);
     matrix_4x4_7F058C4C(mCurrentLevelVisibilityScale);
  
-    data = (s32 *)N64_TO_HOST(ptr_bg_data);
+    data = (s32 *)ptr_bg_data;
     dword_CODE_bss_8007BF98 = *data;
     dword_CODE_bss_8007FF88 = 1;
  
     if (dword_CODE_bss_8007BF98 == 0)
     {
         dword_CODE_bss_8007FF88 = 2;
-        ptr_bgdata_offsets = (s32)data;
-        ptr_bgdata_room_fileposition_list = (bg_room_data *) BG_SEG_TO_PTR(data, ((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[1]);
+        ptr_bgdata_offsets = (bg_addr_t)data;
+        ptr_bgdata_room_fileposition_list = (bg_room_data *) BG_SEG_TO_PTR(data, ((s32 *)ptr_bgdata_offsets)[1]);
         
         // Keep this fake goto for matching.
         goto dummy_label_543534; dummy_label_543534: ;
@@ -915,25 +1048,25 @@ void load_bg_file(LEVEL_INDEX levelid)
             g_MaxNumRooms++;  
         }
  
-        g_BgPortals = (bg_portal_data_entry *) BG_SEG_TO_PTR(data, ((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[2]);
+        g_BgPortals = (bg_portal_data_entry *) BG_SEG_TO_PTR(data, ((s32 *)ptr_bgdata_offsets)[2]);
 
         if (1);
 
-        if (((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[3] == 0)
+        if (((s32 *)ptr_bgdata_offsets)[3] == 0)
         {
             dword_CODE_bss_8007FF90 = 0;
         }
         else
         {
-            dword_CODE_bss_8007FF90 = (s32 *) BG_SEG_TO_PTR(data, ((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[3]);
+            dword_CODE_bss_8007FF90 = (s32 *) BG_SEG_TO_PTR(data, ((s32 *)ptr_bgdata_offsets)[3]);
  
-            if (((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[4] == 0)
+            if (((s32 *)ptr_bgdata_offsets)[4] == 0)
             {
                 dword_CODE_bss_8007FF94 = NULL;
             }
             else
             {
-                dword_CODE_bss_8007FF94 = (f32 *) BG_SEG_TO_PTR(data, ((s32 *)N64_TO_HOST(ptr_bgdata_offsets))[4]);
+                dword_CODE_bss_8007FF94 = (f32 *) BG_SEG_TO_PTR(data, ((s32 *)ptr_bgdata_offsets)[4]);
             }
         }
  
@@ -1013,6 +1146,14 @@ void load_bg_file(LEVEL_INDEX levelid)
  
             g_BgRoomInfo[i].cur_room_totalsize = -1;
         }
+
+#ifdef PORT
+        /* XBLA runtime route (port/src/xblalevelgame.c; XBLA pre-approval,
+         * D914): build the level's rooms from the XBLA mesh and set the served
+         * rooms' sizes, before the room boxes are taken from their vertices.
+         * Inert unless GE_XBROOMS=1. */
+        xblaLevelLoad(levelinfotable[levelentry_index].bg_seg_filename);
+#endif
  
         initializeRoomData();
  
@@ -1128,6 +1269,13 @@ void bgRoomVisibilityRelated(void)
         break;
     }
 
+#ifdef PORT
+    /* D909 behaviour 1 (Dab bgTickPortalsEveryRoom): an XBLA stage draws
+     * every room, so the load budget is the level's room count (Dab's
+     * value: 200).  No-op without the stage's xbla-rooms marker. */
+    if (portXblaRoomsActive())
+        g_RoomLoadBudget = 200;
+#endif
     room = bondviewGetCurrentPlayersRoom();
     g_BgCurrentRoom = room;
 
@@ -1162,6 +1310,25 @@ void bgRoomVisibilityRelated(void)
     }
 
     g_BgCurrentRoom = room;
+#ifdef PORT
+    /* D909 behaviour 2: raise the XBLA stage's far plane to the level mesh
+     * bbox diagonal (Dab gebeanStageTickFar), every tick before the portal
+     * walk.  No-op without the marker. */
+    portXblaRoomsTickFar();
+    /* D921 (Dab gebeanStageTickCamera): GoldenEye's own cameras (intro flyby,
+     * swirl, mission end) can stand outside the level; the HD rooms then cull
+     * back faces. No-op off the route. */
+    if (portXblaRoomsActive())
+    {
+        Mtxf *xbView = camGetWorldToScreenMtxf();
+        Mtxf *xbProj = currentPlayerGetProjectionMatrixF();
+        xblaLevelTickCamera(cammode == CAMERAMODE_INTRO || cammode == CAMERAMODE_FADESWIRL
+                            || cammode == CAMERAMODE_SWIRL || cammode == CAMERAMODE_POSEND,
+                            xbView ? (const float (*)[4])xbView->m : NULL,
+                            xbProj ? (const float (*)[4])xbProj->m : NULL, get_room_data_float2());
+        xblaLevelTickWater();   /* D922 */
+    }
+#endif
     bgDetermineVisibleRooms();
 }
 
@@ -1467,6 +1634,11 @@ bool bgIsRoomOnScreen(s32 roomID, struct rectbbox *screenbox)
     count_bottom = 0;
 
     viGetZRange(zrange);
+#ifdef PORT
+    /* D466: pass 1 of bgDetermineVisibleRooms asks "what would the N64 admit
+     * at the authored far distance". Static read only -- never viSetZRange. */
+    if (portD466InAuthoredPass()) { zrange[1] = portD466AuthoredFar(); }
+#endif
 
     zrange[1] = zrange[1] / mCurrentLevelVisibilityScale;
 
@@ -1588,6 +1760,10 @@ s32 sub_GAME_7F0B5528(s32 portalnum, f32 arg1, coord3d *arg2)
     matrix = camGetWorldToScreenMtxf();
     allbehind = 1;
     viGetZRange(zrange);
+#ifdef PORT
+    /* D466: see bgIsRoomOnScreen. */
+    if (portD466InAuthoredPass()) { zrange[1] = portD466AuthoredFar(); }
+#endif
     zrange[1] /= mCurrentLevelVisibilityScale;
 
     for (i = 0; i < g_BgPortals[portalnum].offset_portal->numPoints; i++) {
@@ -1735,16 +1911,25 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
     {
         s32 degenerate = (bounds.max.x <= bounds.min.x) || (bounds.max.y <= bounds.min.y);
 #ifdef PORT
-        /* D106: a portal straddling the camera near-plane feeds z==0 clip
-         * points into transform3Dto2DWithZScaling, whose inv_z = -1e20 sends
-         * them to +/-1e20-scale screen coords. On N64 those bracket the view
-         * symmetrically so the box just clamps to full screen downstream;
-         * on PC the exact garbage can come back min>max on only one axis, or
-         * non-finite, slipping past the check above and culling the room the
-         * player is walking toward. Any wildly out-of-range / non-finite
-         * bound means "portal fills the view" -> full screensize. */
+        /* D106 (revised by D271): a portal straddling the camera near-plane
+         * feeds z==0 clip points into transform3Dto2DWithZScaling, whose
+         * inv_z = -1e20 sends them to +/-1e20-scale screen coords. On N64
+         * those huge FINITE values flow straight into bgRectIntersect (pure
+         * comparisons), which either clamps them to the parent/screen box
+         * (portal covers the view -> room kept) or yields an empty box
+         * (the portal's visible projection falls off-screen -> room CULLED).
+         * The original D106 guard mapped ANY out-of-range bound to full
+         * screen, which over-included the second case: at Surface 1's boot
+         * view, 9 of 11 near-plane-straddling portals produce garbage that
+         * clamps to an empty box (N64 culls the room) but was forced
+         * full-screen here, drawing whole rooms N64 never submits. Only
+         * NON-FINITE bounds are unsafe to let through (NaN poisons the
+         * comparisons downstream); this projection can reach ~1e26 at most,
+         * so lim=1e38 catches NaN/inf and nothing finite. Finite min>max is
+         * already caught by the `degenerate` check above, which is the N64
+         * code path itself. */
         {
-            const f32 lim = 100000.0f;
+            const f32 lim = 1e38f;
             if (!(bounds.min.x > -lim && bounds.min.x < lim) ||
                 !(bounds.min.y > -lim && bounds.min.y < lim) ||
                 !(bounds.max.x > -lim && bounds.max.x < lim) ||
@@ -1902,7 +2087,7 @@ char *bgDebPrintROOMID(s32 roomId)
 bg_queued_portal_entry g_BgPortalQueue[BG_PORTAL_QUEUE_LEN];
 
 bg_portal_data_entry *g_BgPortals;
-s32 ptr_bgdata_offsets;
+bg_addr_t ptr_bgdata_offsets;
 s32 dword_CODE_bss_8007FF88;
 bg_room_data *ptr_bgdata_room_fileposition_list;
 s32 *dword_CODE_bss_8007FF90;
@@ -2251,6 +2436,22 @@ u8 getROOMID_isRendered(s32 roomID)
     return g_BgRoomInfo[roomID].room_rendered;
 }
 
+#ifdef PORT
+/* D916 (Dab bgRoomIsPortalVisible / g_BgPortalSeen): on an XBLA stage D909
+ * adds every room to the draw list, which also made every chr in the view
+ * cone count as on screen (Facility: the 600-entry ModelHitEntry pool ran
+ * out, a guard's field_20 stayed NULL and chrTestHit faulted). The rooms the
+ * ordinary portal walk reached are noted before D909 adds the rest; chrs and
+ * players ask this instead. Without the stage marker it is
+ * getROOMID_isRendered. */
+static u8 s_XbWalkSeen[MAXROOMCOUNT];
+
+u8 portBgRoomWalkSeen(s32 roomID)
+{
+    return portXblaRoomsActive() ? s_XbWalkSeen[roomID] : g_BgRoomInfo[roomID].room_rendered;
+}
+#endif
+
 
 /*
  * Return butflags1 (confirmed u8)
@@ -2393,6 +2594,25 @@ s32 bgLoadRoomVtxData(s32 roomnum, u8 *dst, s32 len)
         return -1;
     }
 
+#ifdef PORT
+    /* XBLA runtime route: a served room's vertices are already PC Vtx. */
+    {
+        s32 xblen;
+        const void *xb = xblaLevelRoomData(roomnum, XBLALEVEL_VTX, &xblen);
+
+        if (xb != NULL) {
+            if (xblen > len) {   /* D1004: never past the buffer the load was given */
+                osSyncPrintf("xblalevel: room %d HD vertices %d bytes, buffer %d: not loaded (D1004)\n", roomnum, xblen, len);
+                return -1;
+            }
+            __builtin_memcpy(dst, xb, xblen);
+            room->vertices = (Vtx *)dst;
+            room->usize_point_index_binary = xblen;
+            return xblen;
+        }
+    }
+#endif
+
     /**
     * pPointTableBin is stored as a segment-0x0f bgdata address.
     * The seemingly unncessary " + ptr_bg_data - ptr_bg_data" likely comes from paired bgdata pointer/offset macros.
@@ -2455,6 +2675,25 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
         return -1;
     }
 
+#ifdef PORT
+    /* XBLA runtime route: a served room's list is already PC Gfx; it takes
+     * the place of the file load, decompress and widen. */
+    {
+        s32 xblen;
+        const void *xb = xblaLevelRoomData(roomnum, XBLALEVEL_PRIMARY, &xblen);
+
+        if (xb != NULL) {
+            if (xblen > allocsize) {   /* D1004: never past the buffer the load was given */
+                osSyncPrintf("xblalevel: room %d HD list %d bytes, buffer %d: not loaded (D1004)\n", roomnum, xblen, allocsize);
+                return -1;
+            }
+            __builtin_memcpy(dst, xb, xblen);
+            expanded_size = xblen;
+            goto xbla_served;
+        }
+    }
+#endif
+
     // Load the compressed data into the end of the buffer, starting at dst.
     scratch = dst + (allocsize - size);
 
@@ -2469,15 +2708,6 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 
     obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, scratch, fileoffset, size);
 
-#if defined(PORT)
-    if (getenv("GE_D69BB")) {
-        osSyncPrintf("D69bb primGdl room=%d fileoffset=%08x size=%d "
-                     "compbytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
-                     roomnum, (unsigned)fileoffset, (int)size,
-                     scratch[0], scratch[1], scratch[2], scratch[3],
-                     scratch[4], scratch[5], scratch[6], scratch[7]);
-    }
-#endif
 
     // Decompress from the end-of-buffer location at dst.
     expanded_size = bgDecompress(scratch, dst);
@@ -2486,17 +2716,9 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     /* D85: widen the raw N64 GDL blob (8-byte BE Gfx) to PC Gfx_le
      * (16-byte LE) in place before any consumer reads it. */
     expanded_size = bgWidenRoomGdl(dst, expanded_size);
+xbla_served:
 #endif
 
-#if defined(PORT)
-    if (getenv("GE_D69BB")) {
-        osSyncPrintf("D69bb primGdl room=%d expanded=%d dstbytes="
-                     "%02x%02x%02x%02x%02x%02x%02x%02x\n",
-                     roomnum, (int)expanded_size,
-                     dst[0], dst[1], dst[2], dst[3],
-                     dst[4], dst[5], dst[6], dst[7]);
-    }
-#endif
 
     /**
      * Copy the decompressed GDL back to the end of the buffer as scratch.
@@ -2518,30 +2740,7 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     roominfo->ptr_expanded_mapping_info = dst;
     roominfo->usize_primary_DL_binary = expanded_size;
 
-#if defined(PORT)
-    /* TEMP D85: dump the post-texLoadFromGdl primary GDL command stream. */
-    if (getenv("GE_D85DUMP")) {
-        Gfx *g = (Gfx *)dst;
-        s32 k;
-        osSyncPrintf("D85DUMP room=%d dst=%p size=%d\n", roomnum, (void *)dst, (int)size);
-        for (k = 0; k < 400; k++) {
-            u32 w0 = (u32)g[k].words.w0;
-            u32 w1 = (u32)g[k].words.w1;
-            osSyncPrintf("D85DUMP  [%3d] op=%02x w0=%08x w1=%08x\n", k, (u8)(w0 >> 24), w0, w1);
-            if ((u8)(w0 >> 24) == 0xB8) break; /* G_ENDDL */
-        }
-    }
-#endif
 
-#if defined(PORT)
-    /* TEMP D63: log primary GDL load result (env GE_D63=1) */
-    if (getenv("GE_D63")) {
-        u32 *w = (u32 *)dst;
-        osSyncPrintf("D63 bgLoadRoomPrimaryGdl room=%d dst=%p expanded=%d final=%d w0..3=(%08x,%08x,%08x,%08x)\n",
-                     roomnum, (void *)dst, (int)expanded_size, (int)size,
-                     w[0], w[1], w[2], w[3]);
-    }
-#endif
 
     // Return the uncompressed data size.
     return expanded_size;
@@ -2577,6 +2776,25 @@ s32 bgLoadRoomSecondaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
         return -1;
     }
 
+#ifdef PORT
+    /* XBLA runtime route: a served room's list is already PC Gfx; it takes
+     * the place of the file load, decompress and widen. */
+    {
+        s32 xblen;
+        const void *xb = xblaLevelRoomData(roomnum, XBLALEVEL_SECONDARY, &xblen);
+
+        if (xb != NULL) {
+            if (xblen > allocsize) {   /* D1004: never past the buffer the load was given */
+                osSyncPrintf("xblalevel: room %d HD list %d bytes, buffer %d: not loaded (D1004)\n", roomnum, xblen, allocsize);
+                return -1;
+            }
+            __builtin_memcpy(dst, xb, xblen);
+            expanded_size = xblen;
+            goto xbla_served;
+        }
+    }
+#endif
+
     // Load the compressed data into the end of the buffer, starting at dst.
     scratch = dst + (allocsize - size);
 
@@ -2598,6 +2816,7 @@ s32 bgLoadRoomSecondaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     /* D85: widen the raw N64 GDL blob (8-byte BE Gfx) to PC Gfx_le
      * (16-byte LE) in place before any consumer reads it. */
     expanded_size = bgWidenRoomGdl(dst, expanded_size);
+xbla_served:
 #endif
 
     /**
@@ -2666,11 +2885,20 @@ void bgLoadRoomModelData(s32 roomID)
 
     used = 0;
 
+#if defined(PORT)
+    static int d104ld_on = -1; /* D302-class cache */
+    static s32 d104ld_n = 0;
+    if (d104ld_on < 0) d104ld_on = getenv("GE_D104") != NULL;
+#define D104LD(...) do { if (d104ld_on && d104ld_n++ < 4000) osSyncPrintf(__VA_ARGS__); } while (0)
+#else
+#define D104LD(...) do {} while (0)
+#endif
+
     // Room ID is out of range?
-    if (roomID >= g_MaxNumRooms) goto end;
+    if (roomID >= g_MaxNumRooms) { D104LD("D104 LOAD room=%d FAIL oob\n", roomID); goto end; }
 
     // Room is already loaded?
-    if (g_BgRoomInfo[roomID].model_bin_loaded) goto end;
+    if (g_BgRoomInfo[roomID].model_bin_loaded) { D104LD("D104 LOAD room=%d skip ld=%d\n", roomID, (s32)g_BgRoomInfo[roomID].model_bin_loaded); goto end; }
 
     // Get the cached file size. Is zero when the size is not yet known.
     allocsize = g_BgRoomInfo[roomID].cur_room_totalsize;
@@ -2694,7 +2922,24 @@ void bgLoadRoomModelData(s32 roomID)
     */
     data = memaAlloc(allocsize);
 
-    if (data == NULL) goto end;
+    if (data == NULL) { D104LD("D104 LOAD room=%d FAIL alloc size=%d\n", roomID, allocsize); goto end; }
+
+#ifdef PORT
+    /* XBLA runtime route (port/src/xblalevelgame.c; XBLA pre-approval, D914):
+     * a served room loads whole or not at all. Its vertices are far bigger
+     * than the file's, and a first load's block (memaGetLongestFree) could
+     * fit the display list but not them; the room was then drawn with no
+     * vertices (segment 0x0E = 0). Treated as the failed alloc above. */
+    {
+        const s32 xbneed = xblaLevelRoomNeed(roomID);
+
+        if (xbneed > 0 && allocsize < xbneed) {
+            D104LD("D104 LOAD room=%d FAIL xbla need=%d size=%d\n", roomID, xbneed, allocsize);
+            memaFree(data, allocsize);
+            goto end;
+        }
+    }
+#endif
 
     if (g_BgRoomInfo[roomID].csize_point_index_binary)
     {
@@ -2744,6 +2989,10 @@ void bgLoadRoomModelData(s32 roomID)
 
     g_BgRoomInfo[roomID].cur_room_totalsize = ((used + 0x20) & ~0xf);
     g_BgRoomInfo[roomID].model_bin_loaded = 1;
+    D104LD("D104 LOAD room=%d OK used=%d vtx=%d prim=%d sec=%d\n", roomID, used,
+        (s32)g_BgRoomInfo[roomID].usize_point_index_binary,
+        (s32)g_BgRoomInfo[roomID].usize_primary_DL_binary,
+        (s32)g_BgRoomInfo[roomID].usize_secondary_DL_binary);
 
     // If wasted space is detected, shrink allocated memory block.
     if (allocsize != ((used + 0x20) & ~0xf))
@@ -2766,6 +3015,15 @@ void bgLoadRoomModelData(s32 roomID)
                 (Gfx *)((u8 *)g_BgRoomInfo[roomID].ptr_secondary_expanded_mapping_info + g_BgRoomInfo[roomID].usize_secondary_DL_binary),
                 5);
         }
+#ifdef PORT
+        {   /* D1005 (XBLA, pre-approved inert hook; Dab gebeanStageFogRoom): a
+             * served HD room fogs every surface - the swap above misses some
+             * of the leaf's modes, which then drew unfogged among fogged ones */
+            extern void xblaLevelFogRoom(int room, void *pri, int prilen, void *sec, int seclen);
+            xblaLevelFogRoom(roomID, g_BgRoomInfo[roomID].ptr_expanded_mapping_info, (s32)g_BgRoomInfo[roomID].usize_primary_DL_binary,
+                             g_BgRoomInfo[roomID].ptr_secondary_expanded_mapping_info, (s32)g_BgRoomInfo[roomID].usize_secondary_DL_binary);
+        }
+#endif
     }
     else
     {
@@ -2906,23 +3164,36 @@ Gfx *bgRenderRoomPrimary(Gfx *gdl, s32 room_index)
 
         if (g_BgRoomInfo[room_index].model_bin_loaded == 0)
         {
+#if defined(PORT)
+            /* TEMP D104/D294: room is on the drawn list but not rendered this
+             * frame (no load budget / load failed) -- its scissor region shows
+             * whatever was behind it. Log every occurrence, capped. */
+            static int d104skip_on = -1;
+            static s32 d104skip_n = 0;
+            if (d104skip_on < 0) d104skip_on = getenv("GE_D104") != NULL;
+            if (d104skip_on && d104skip_n++ < 4000) {
+                osSyncPrintf("D104 SKIP room=%d budget=%d\n",
+                    room_index, (s32)g_RoomLoadBudget);
+            }
+#endif
             return gdl;
         }
         else
         {
             gdl = applyRoomMatrixToDisplayList(gdl, room_index);
 
-#if defined(PORT)
-            /* TEMP D63: log primary GDL at render time (env GE_D63=1) */
-            if (getenv("GE_D63")) {
-                u32 *w = (u32 *)g_BgRoomInfo[room_index].ptr_expanded_mapping_info;
-                osSyncPrintf("D63 bgRenderRoomPrimary room=%d ptr=%p usize=%d w0..3=(%08x,%08x,%08x,%08x)\n",
-                             room_index, (void *)g_BgRoomInfo[room_index].ptr_expanded_mapping_info,
-                             (int)g_BgRoomInfo[room_index].usize_primary_DL_binary,
-                             w[0], w[1], w[2], w[3]);
+#ifdef PORT
+            {   /* D1004: GE_XBONLYROOMS isolates rooms (dev; inert unset) */
+                extern int xblaLevelRoomSkip(int room);
+                if (xblaLevelRoomSkip(room_index))
+                    return gdl;
             }
 #endif
             gSPSegment(gdl++, SPSEGMENT_BG_VTX, OS_K0_TO_PHYSICAL(g_BgRoomInfo[room_index].vertices));
+#ifdef PORT
+            /* D921: a served XBLA room's culling (Dab bg.c:3883); unchanged otherwise */
+            gdl = (Gfx *)xblaLevelRoomCull(gdl, room_index);
+#endif
             gSPDisplayList(gdl++, OS_K0_TO_PHYSICAL(g_BgRoomInfo[room_index].ptr_expanded_mapping_info));
 
             // Set the room's state to "loaded"
@@ -2957,14 +3228,11 @@ Gfx *bgRenderRoomSecondary(Gfx *gdl, s32 room_index)
         {
             gdl = applyRoomMatrixToDisplayList(gdl, room_index);
 
-#if defined(PORT)
-            /* TEMP D63: log secondary GDL at render time (env GE_D63=1) */
-            if (getenv("GE_D63")) {
-                u32 *w = (u32 *)g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info;
-                osSyncPrintf("D63 bgRenderRoomSecondary room=%d ptr=%p usize=%d w0..3=(%08x,%08x,%08x,%08x)\n",
-                             room_index, (void *)g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info,
-                             (int)g_BgRoomInfo[room_index].usize_secondary_DL_binary,
-                             w[0], w[1], w[2], w[3]);
+#ifdef PORT
+            {   /* D1004: GE_XBONLYROOMS (above) */
+                extern int xblaLevelRoomSkip(int room);
+                if (xblaLevelRoomSkip(room_index))
+                    return gdl;
             }
 #endif
             gSPSegment(gdl++, SPSEGMENT_BG_VTX, OS_K0_TO_PHYSICAL(g_BgRoomInfo[room_index].vertices));
@@ -3024,21 +3292,6 @@ void bgBuildRoomVtxBounds(s32 roomID)
     cmdindex = 0;
     numpoints = 0;
 
-#if defined(PORT)
-    /* TEMP D69: log the vtx-bounds walk (env GE_D69BB=1) */
-    if (getenv("GE_D69BB")) {
-        osSyncPrintf("D69bb room=%d gdl=%p vertices=%p usizePrim=%d usizePts=%d\n",
-                     roomID, (void *)gdl, (void *)vertices,
-                     (int)g_BgRoomInfo[roomID].usize_primary_DL_binary,
-                     (int)g_BgRoomInfo[roomID].usize_point_index_binary);
-        for (cmdindex = 0; cmdindex < 8; cmdindex++) {
-            osSyncPrintf("D69bb  cmd[%d] cmd=%02x par=%08x addr=%08x\n",
-                         cmdindex, gdl[cmdindex].dma.cmd,
-                         (unsigned)gdl[cmdindex].dma.par,
-                         (unsigned)gdl[cmdindex].dma.addr);
-        }
-    }
-#endif
 
     while (gdl[cmdindex].dma.cmd != G_ENDDL)
     {
@@ -3084,15 +3337,23 @@ void bgBuildRoomVtxBounds(s32 roomID)
                 points[numpoints].max[i] = -0x8000;
             }
 
-            numvertices = ((gdl[cmdindex].dma.par >> 4) & 0xf) + 1;
-
 #ifdef PORT
-            /* vertices is a real buffer pointer; (u32) drops its high half.
-             * The segment offset is a plain byte offset into it. */
-            vtx = (Vtx *)((u8 *)vertices + SEGMENT_OFFSET(gdl[cmdindex].dma.addr));
+            /* D312: on N64 `dma.par` IS the G_VTX params byte ((n-1)<<4|v0),
+             * but the PC Gfx_le shim packs w0 = (cmd<<24)|(par<<16)|len and
+             * Gdma_le.par spans bits 0-23 -- so `(dma.par>>4)&0xf` reads the
+             * low nibble of len>>4 (= n&0xf), not the (n-1) field. Batches
+             * with exactly 16 vertices (the common case) collapse to
+             * numvertices=1: the batch's bounds shrink to a single vertex and
+             * bgTestBulletHitBackground's per-batch AABB pretest rejects the
+             * batch for nearly every ray, so its triangles are never tested
+             * (D312 projectile pass-through / D313 missing bullet impacts).
+             * Recover the params byte from bits 16-23 of words.w0. */
+            numvertices = (((u32)gdl[cmdindex].words.w0 >> 20) & 0xf) + 1;
 #else
-            vtx = (Vtx *)(SEGMENT_OFFSET(gdl[cmdindex].dma.addr) + (u32)vertices);
+            numvertices = ((gdl[cmdindex].dma.par >> 4) & 0xf) + 1;
 #endif
+
+            vtx = (Vtx *)PORT_N64PTR(void, SEGMENT_OFFSET(gdl[cmdindex].dma.addr) + (u32)vertices);
 
 #if defined(PORT)
             /* TEMP D69 safety net: the room primary/secondary DL binaries
@@ -3391,6 +3652,13 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
     #define BGCMD(g) (*((u8 *) (g)))
 #endif
 #ifdef PORT
+    /* D919 (Dab bgTriPassesShots, bg.c:4842): on an XBLA stage a bullet passes
+     * a served room's cut-out / translucent picture, as GoldenEye's railings
+     * (never in a room's primary list) never stopped one. 0 off the route. */
+    extern int xblaLevelTilePassesShots(unsigned long long w1);
+    #define BGPASSES(t) (BGCMD(t) == G_SETTIMG && xblaLevelTilePassesShots((unsigned long long)(t)->words.w1))
+#endif
+#ifdef PORT
     /* D154: this room-geometry ray/hit-test is an unported N64 GBI parser --
      * raw ((u8*)gdl)[k] / ((u32*)gdl)[i] byte/word indexing assumes the 8-byte
      * N64 Gfx, but the room DL here is the 16-byte PC Gfx (D85 bgWidenRoomGdl +
@@ -3434,11 +3702,6 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
     {
         static s32 d154_calls = 0;
         d154_calls++;
-        if (d154_calls <= 64 && getenv("GE_D154")) {
-            osSyncPrintf("D154 call#%d room=%d gdlidx=%d vtxoff=%d op=%d hdr w0=%08x w1=%08x\n",
-                         d154_calls, (int)roomnum, (int)point->gdlindex, (int)vtxoff,
-                         (int)op, (unsigned)(u32)gdl[-1].words.w0, (unsigned)(u32)gdl[-1].words.w1);
-        }
     }
 #endif
 
@@ -3461,11 +3724,6 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                 idx[0] = (((u8 *) gdl)[5] / 10) - vtxoff;
                 idx[1] = (((u8 *) gdl)[6] / 10) - vtxoff;
                 idx[2] = (((u8 *) gdl)[7] / 10) - vtxoff;
-#endif
-#ifdef PORT
-                if (getenv("GE_D154"))
-                    osSyncPrintf("D154   TRI1 w1=%08x idx=%d,%d,%d\n",
-                                 (unsigned)(u32)gdl->words.w1, (int)idx[0], (int)idx[1], (int)idx[2]);
 #endif
                 i = 0;
                 
@@ -3514,7 +3772,11 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
 
                 if (bgTestRayIntersectsBbox(from, dir, (s32 *) (&bboxMin), (s32 *) (&bboxMax)))
                 {
-                    if (intersectRayTriangle(PORT_PTRADD(Vertex *, vtxbase, (idx[0]) << 4), PORT_PTRADD(Vertex *, vtxbase, (idx[1]) << 4), PORT_PTRADD(Vertex *, vtxbase, (idx[2]) << 4), (coord3d *) (((roomnum * 24) + ((s32) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#ifdef PORT
+                    if (intersectRayTriangle((Vertex *)((uintptr_t)vtxbase - (0 - (idx[0] << 4))), (Vertex *)((uintptr_t)vtxbase - (0 - (idx[1] << 4))), (Vertex *)((uintptr_t)vtxbase - (0 - (idx[2] << 4))), (coord3d *) (((roomnum * 24) + ((uintptr_t) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#else
+                    if (intersectRayTriangle((Vertex *)((s32)vtxbase - (0 - (idx[0] << 4))), (Vertex *)((s32)vtxbase - (0 - (idx[1] << 4))), (Vertex *)((s32)vtxbase - (0 - (idx[2] << 4))), (coord3d *) (((roomnum * 24) + ((s32) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#endif
                     {
                         tcmd = gdl;
                         dx = ((s32) hitbuf.hitpos.x) - ((s32) from->x);
@@ -3544,7 +3806,8 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                         else
                         {
                             #ifdef PORT
-                            texnum = -1;  /* D154: KSEG0 texnum deref invalid for converted GDLs (cf. D135) */
+                            /* D154: KSEG0 texnum deref invalid for converted GDLs (cf. D135). D431 (#119): light fixtures are the one texture class the game acts on, so recover their image id from the fixture table. */
+                            texnum = lightFixtureTexnumForGfx(gdl, roomnum);
 #else
                             temp.word = ((u32 *) tcmd)[1] - 8;
                             texnum = *((u16 *) (temp.word | 0x80000000));
@@ -3559,7 +3822,11 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                         if (dist);
 
                         // Texture 0x4FD is used for the light shafts that come through windows in Archives.
+#ifdef PORT
+                        if ((score < bestScore) && (texnum != 0x4FD) && !BGPASSES(tcmd))
+#else
                         if ((score < bestScore) && (texnum != 0x4FD))
+#endif
                         {
                             bestScore = score;
                             hitthing->hitpos.x = hitbuf.hitpos.x;
@@ -3647,12 +3914,6 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                             idx2[2] = (((u32) ((u16 *) gdl)[1]) >> 12) - vtxoff;
                         }
 #endif
-#ifdef PORT
-                        if (getenv("GE_D154"))
-                            osSyncPrintf("D154   TRI4 s2=%d w0=%08x w1=%08x idx2=%d,%d,%d\n",
-                                         (int)s2, (unsigned)(u32)gdl->words.w0, (unsigned)(u32)gdl->words.w1,
-                                         (int)idx2[0], (int)idx2[1], (int)idx2[2]);
-#endif
 
                         i = 0;
 
@@ -3697,7 +3958,11 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
 
                         if (bgTestRayIntersectsBbox(from, dir, (s32 *) (&bboxMin2), (s32 *) (&bboxMax2)))
                         {
-                            if (intersectRayTriangle(PORT_PTRADD(Vertex *, vtxbase, (idx2[0]) << 4), PORT_PTRADD(Vertex *, vtxbase, (idx2[1]) << 4), PORT_PTRADD(Vertex *, vtxbase, (idx2[2]) << 4), (coord3d *) (((roomnum * 24) + ((s32) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#ifdef PORT
+                            if (intersectRayTriangle((Vertex *)((uintptr_t)vtxbase - (0 - (idx2[0] << 4))), (Vertex *)((uintptr_t)vtxbase - (0 - (idx2[1] << 4))), (Vertex *)((uintptr_t)vtxbase - (0 - (idx2[2] << 4))), (coord3d *) (((roomnum * 24) + ((uintptr_t) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#else
+                            if (intersectRayTriangle((Vertex *)((s32)vtxbase - (0 - (idx2[0] << 4))), (Vertex *)((s32)vtxbase - (0 - (idx2[1] << 4))), (Vertex *)((s32)vtxbase - (0 - (idx2[2] << 4))), (coord3d *) (((roomnum * 24) + ((s32) ptr_bgdata_room_fileposition_list)) + 12), from, to, dir, &hitbuf))
+#endif
                             {
                                 tcmd = gdl;
                                 dx = ((s32) hitbuf.hitpos.x) - ((s32) from->x);
@@ -3727,7 +3992,8 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                                 else
                                 {
                                     #ifdef PORT
-                                    texnum = -1;  /* D154: KSEG0 texnum deref invalid for converted GDLs (cf. D135) */
+                                    /* D154: KSEG0 texnum deref invalid for converted GDLs (cf. D135). D431 (#119): light fixtures are the one texture class the game acts on, so recover their image id from the fixture table. */
+                                    texnum = lightFixtureTexnumForGfx(gdl, roomnum);
 #else
                                     temp.word = ((u32 *) tcmd)[1] - 8;
                                     texnum = *((u16 *) (temp.word | 0x80000000));
@@ -3741,7 +4007,11 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
 
                                 if ((score || dist));
 
+#ifdef PORT
+                                if ((score < bestScore) && (texnum != 0x4FD) && !BGPASSES(tcmd))
+#else
                                 if ((score < bestScore) && (texnum != 0x4FD))
+#endif
                                 {
                                     bestScore = score;
                                     hitthing->hitpos.x = hitbuf.hitpos.x;
@@ -3776,11 +4046,15 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
     }
 #ifdef PORT
     #undef BGCMD
+    #undef BGPASSES
+    /* D919: a ray that met only passing tiles hit nothing (hitthing unset) */
+    if (found && bestScore == 0x7FFFFFFF && portXblaRoomsActive()) {
+        found = 0;
+    }
 #endif
 
     return found;
 }
-
 
 /**
  * In order to make bgTestBulletHitBackground match, 4 bytes had to dropped from the regular HitThing struct.
@@ -4323,11 +4597,10 @@ s32 sub_GAME_7F0B7F84(s32 value, s32 roomnum, s32 portalnum /*canonically p*/, s
     sub_GAME_7F0B96CC(portalnum, &metric);
     playermetric = ((metric.normal.z * playerpos->z) + ((metric.normal.x * playerpos->x) + (metric.normal.y * playerpos->y))) * room_data_float1;
     portalmetric = sub_GAME_7F0B9990(portalnum);
- 
     if (roomnum == g_BgPortals[portalnum].connectedRoom1)
     {
         otherroom = g_BgPortals[portalnum].connectedRoom2;
- 
+
         if (metric.max <= (playermetric - portalmetric))
         {
             return value;
@@ -4788,7 +5061,11 @@ void *sub_GAME_7F0B8A24(s32 *pc)
 /**
  * Address: 7F0B8A6C
  */
+#ifdef PORT
+static void bgDetermineVisibleRoomsImpl(void)
+#else
 void bgDetermineVisibleRooms(void) 
+#endif
 {
     f32 screenbounds[4];
     s32 var_s0;
@@ -4798,8 +5075,17 @@ void bgDetermineVisibleRooms(void)
 #endif
     s32 temp_v1;
     s32 i;
+#ifdef PORT
+    /* D909 behaviour 1 */
+    f32 xrmDist;
+    coord3d *xrmCam;
+#endif
 
     bgUpdateCurrentPlayerScreenMinMax();
+#ifdef PORT
+    /* D468: the authored (gameplay) pass sees only the cartridge-widest view. */
+    if (portD466InAuthoredPass()) { portD468ShrinkBox(&g_CurrentPlayer->screensize.min.x); }
+#endif
 
     screenbounds[0] = g_CurrentPlayer->screensize.min.x;
     screenbounds[1] = g_CurrentPlayer->screensize.min.y;
@@ -4893,6 +5179,41 @@ void bgDetermineVisibleRooms(void)
 #endif
     }
 
+#ifdef PORT
+    /* D909 behaviour 1 (Dab bgTickPortalsSpectate): add every room of an
+     * XBLA stage to the draw list.  HD meshes can stand outside their room
+     * boxes and the portal walk cannot see through unlinked geometry, so
+     * visibility is not the culling mechanism here.  The draw order is the
+     * camera distance / 100 clamped to 255 (Dab's formula); the opaque pass
+     * walks unk1 ascending and the translucent pass descending, so the
+     * distant (mountain) rooms come first in the secondary pass.  The
+     * player's room was already added with unk1 0 by the walk; the draw
+     * list is capped at its size (NTSC 204 slots; the EU build's 124-slot
+     * list clamps appends at 120 inside sub_GAME_7F0B39BC).  No-op without
+     * the stage's xbla-rooms marker. */
+    if (portXblaRoomsActive())
+    {
+        /* D916: what the walk reached, before every room is added */
+        for (var_s0 = 0; var_s0 < MAXROOMCOUNT; var_s0++)
+            s_XbWalkSeen[var_s0] = g_BgRoomInfo[var_s0].room_rendered;
+
+        xrmCam = bondviewGetCurrentPlayersPosition();
+        for (var_s0 = 1; var_s0 < g_MaxNumRooms; var_s0++)
+        {
+            f32 cx = (g_BgRoomInfo[var_s0].minbounds.x + g_BgRoomInfo[var_s0].maxbounds.x) * 0.5f;
+            f32 cy = (g_BgRoomInfo[var_s0].minbounds.y + g_BgRoomInfo[var_s0].maxbounds.y) * 0.5f;
+            f32 cz = (g_BgRoomInfo[var_s0].minbounds.z + g_BgRoomInfo[var_s0].maxbounds.z) * 0.5f;
+
+            if (var_s0 == g_BgCurrentRoom)
+                continue;
+            if (g_BgNumberOfRoomsDrawn >= sizeof(dword_CODE_bss_8007FFA0) / sizeof(dword_CODE_bss_8007FFA0[0]))
+                break;
+            xrmDist = sqrtf((cx - xrmCam->x) * (cx - xrmCam->x) + (cy - xrmCam->y) * (cy - xrmCam->y) + (cz - xrmCam->z) * (cz - xrmCam->z));
+            sub_GAME_7F0B39BC(var_s0, (s32)(xrmDist > 25500.0f ? 255.0f : xrmDist / 100.0f), &g_CurrentPlayer->screensize, 1);
+        }
+    }
+#endif
+
     for (var_s0 = 0; g_BgPortals[var_s0].offset_portal != NULL; var_s0++) 
     {
         temp_v1 = g_BgPortals[var_s0].connectedRoom1;
@@ -4908,6 +5229,42 @@ void bgDetermineVisibleRooms(void)
         }
     }
 }
+
+
+#ifdef PORT
+/**
+ * D466 (#125): Video.DrawDistance must not change gameplay visibility.
+ * When the draw-distance multiplier is > 1 (or GE_D466_FORCE), run the
+ * original body TWICE: first with the zrange far reads pinned to the level's
+ * authored FarFog (what the N64 would admit), snapshotting room_rendered /
+ * room_neighbor_to_rendered into port arrays that the gameplay readers use
+ * (portRoomGameplayVisible); then the normal extended pass, which rendering
+ * uses. Order matters: pass 2 resets every piece of draw-list state, so the
+ * extended result is exactly what it was before this change. Pass 1 loads
+ * nothing (room loading happens in bgRenderRoom*, gated on D_80044858, which
+ * is restored). The authored set is a subset of the extended set.
+ */
+void bgDetermineVisibleRooms(void)
+{
+    portD468UpdateClamp();   /* D468: per player view, before portD466Active() */
+    if (portD466Active()) {
+        s32 savedStagger = D_80044858;
+        s32 i;
+
+        portD466SetAuthoredPass(1);
+        bgDetermineVisibleRoomsImpl();
+        portD466SetAuthoredPass(0);
+
+        for (i = 0; i < MAXROOMCOUNT; i++) {
+            portD466StoreRoom(i, g_BgRoomInfo[i].room_rendered, g_BgRoomInfo[i].room_neighbor_to_rendered);
+        }
+        D_80044858 = savedStagger;
+    }
+
+    bgDetermineVisibleRoomsImpl();
+    portD466FrameLog();
+}
+#endif
 
 
 /**
@@ -5182,14 +5539,9 @@ void bgRoomCalcBB(s32 room) // canonical name
     u8 wasloaded;
 
 #ifdef PORT
-    /* The list is a real pointer; (s32) drops its high half. */
-    roomdata = (bg_room_data *) ((u8 *) ptr_bgdata_room_fileposition_list + room * 24);
-#else
-#ifdef PORT
-    roomdata = (bg_room_data *) ((u8 *) ptr_bgdata_room_fileposition_list + room * 24);
+    roomdata = (bg_room_data *) ((uintptr_t) ptr_bgdata_room_fileposition_list + room * 24);
 #else
     roomdata = (bg_room_data *) ((s32) ptr_bgdata_room_fileposition_list + room * 24);
-#endif
 #endif
 
     if (roomdata->pPointTableBin == NULL)
@@ -5224,7 +5576,7 @@ void bgRoomCalcBB(s32 room) // canonical name
 
     vertices = g_BgRoomInfo[room].vertices;
 #ifdef PORT
-    roomdata = (bg_room_data *) ((u8 *) ptr_bgdata_room_fileposition_list + room * 24);
+    roomdata = (bg_room_data *) ((uintptr_t) ptr_bgdata_room_fileposition_list + room * 24);
 #else
     roomdata = (bg_room_data *) ((s32) ptr_bgdata_room_fileposition_list + room * 24);
 #endif
@@ -5236,7 +5588,14 @@ void bgRoomCalcBB(s32 room) // canonical name
     limits.maxY = -0x7fff;
     limits.maxZ = -0x7fff;
 
-    for (; vertices < PORT_PTRADD(Vtx *, g_BgRoomInfo[room].vertices, g_BgRoomInfo[room].usize_point_index_binary); vertices++)
+#ifdef PORT
+    /* D441 (#107, italoarruda): the induction variable is a full host pointer;
+     * an (s32) bound sign-extends/truncates above 2 GiB, the loop never runs and
+     * the room keeps an inverted bounding box. Same byte arithmetic. */
+    for (; vertices < (Vtx *) ((uintptr_t) g_BgRoomInfo[room].vertices + g_BgRoomInfo[room].usize_point_index_binary); vertices++)
+#else
+    for (; vertices < (Vtx *) ((s32) g_BgRoomInfo[room].vertices + g_BgRoomInfo[room].usize_point_index_binary); vertices++)
+#endif
     {
         for (j = 0; j < 3; j++)
         {
@@ -5551,6 +5910,20 @@ void bgOrderPortal(s32 portalnum) // canonical name
 
     bgGetRoomCenter(roomnum1, &room1centre);
     bgGetRoomCenter(roomnum2, &room2centre);
+#ifdef PORT
+    {
+        /* D1014 (XBLA pre-approval, inert off an XBLA stage): the level load puts the HD rooms in before bgRoomCalcBB
+         * takes the room boxes from their vertices, and the HD mesh stands outside the N64 box, so a room's centre
+         * moved and some portals were oriented the other way round (Caverns' elevator doorway among them): the
+         * visibility walk then stopped at its first side test and no guard past the elevator counted as on screen.
+         * Orient by GoldenEye's own box centres, as the cartridge does. Rooms without one keep the live centre. */
+        extern int portXblaRoomCentreN64(int room, float dst[3]);
+        if (portXblaRoomsActive()) {
+            portXblaRoomCentreN64(roomnum1, room1centre.f);
+            portXblaRoomCentreN64(roomnum2, room2centre.f);
+        }
+    }
+#endif
 
     sub_GAME_7F0B96CC(portalnum, &metric);
 
@@ -5905,8 +6278,23 @@ void sub_GAME_7F0BA2D4(coord3d *bbmin, coord3d *bbmax, s32 *room_list, s32 *coun
                         goto next_portal;
                     }
                     
+#ifdef PORT
+                    /* D491: the N64 read each coord3d across three separately-declared
+                     * adjacent s32 globals (D_80044904..0C = FLT_MAX bits, D_80044910..18 =
+                     * -FLT_MAX bits). mingw lays them out in reverse order, so the reads
+                     * picked up neighbouring data: portal_max started as {-FLT_MAX, FLT_MAX,
+                     * FLT_MAX} and every portal's Y/Z max stuck at FLT_MAX. Read the named
+                     * globals instead. Layout only (porting-notes D5), no logic change. */
+                    portal_min.x = *(f32 *) &D_80044904;
+                    portal_min.y = *(f32 *) &D_80044908;
+                    portal_min.z = *(f32 *) &D_8004490C;
+                    portal_max.x = *(f32 *) &D_80044910;
+                    portal_max.y = *(f32 *) &D_80044914;
+                    portal_max.z = *(f32 *) &D_80044918;
+#else
                     portal_min = *(coord3d *) &D_80044904;
                     portal_max = *(coord3d *) &D_80044910;
+#endif
                     portal_pts = g_BgPortals[portal_idx].offset_portal;
                     
                     for (j = 0; j < portal_pts->numPoints; j++)

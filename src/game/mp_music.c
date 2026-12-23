@@ -1,9 +1,17 @@
 #include <ultra64.h>
+#ifdef PORT
+#include <stdlib.h>
+#include "audiotrace.h"
+#include "envflag.h"
+#endif
 #include <music.h>
 #include "music_0D2720.h"
 #include "options.h"
 #include "mp_music.h"
 #include "lv.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1078 RULE-2 (standing grant 2026-10-21): co-op music-state trap */
+#endif
 
 #ifdef VERSION_EU
 #define MP_MUSIC_FRAMERATE 50
@@ -33,9 +41,23 @@ s32 mission_state = MISSION_STATE_0;
 
 
 
+/**
+ * D6-class bug (docs/porting-notes.md): missing "return" on a non-void
+ * function whose body is a single tail call. The N64/IDO build happened to
+ * leave get_mTrack2Vol()'s result in $v0, so the ASM ground truth "works" by
+ * accident; GCC at -O2 (the PC release build) does not guarantee that, and
+ * every caller of this function (set_missionstate()'s MISSION_STATE_1/4
+ * transitions -- i.e. every in-level music-track-start trigger) fed
+ * musicTrack1ApplySeqpVol()/musicTrack3ApplySeqpVol() a garbage/zero volume,
+ * silencing level music while leaving note-on processing intact (D77).
+ */
 u16 sub_GAME_7F0C0BF0(void)
 {
+#ifdef AVOID_UB
+    return get_mTrack2Vol();
+#else
     get_mTrack2Vol();
+#endif
 }
 
 u16 sub_GAME_7F0C0C10(void)
@@ -54,6 +76,11 @@ MISSION_STATE_ID get_mission_state(void)
 void set_missionstate(MISSION_STATE_ID arg0)
 {
     s32 old_mission_state = mission_state;
+
+#ifdef PORT
+    if (GE_ENVFLAG("GE_AUDIOTRACE") && old_mission_state != (s32)arg0)
+        geTracePrintf("audiotrace.log", "[MISSIONSTATE] %d -> %d\n", (int)old_mission_state, (int)arg0);
+#endif
 
     mission_state = arg0;
 
@@ -304,6 +331,27 @@ void set_missionstate(MISSION_STATE_ID arg0)
     osSyncPrintf("Invalid current music state %d\n", arg0);
 #endif
 
+#ifdef GE_ONLINE
+    /* D1078 RULE-2 (standing grant 2026-10-21): on a live co-op stage an
+     * unhandled (old,new) music-state pair must not spin the host forever
+     * (D1076 Open 5: the host froze here ~45 s into co-op Bunker 1 and the
+     * client rubber-banded). Keep the new state and carry on. Retail never
+     * reaches this; the #else is the retail trap verbatim.
+     *
+     * D1171 (D1116): the predicate gained the co-op RUN scope. A mid-stage peer
+     * drop used to clear netCoopActive() while the co-op stage was still loaded
+     * -- an orphaned host then ran this switch with a mission_state the retail
+     * sequence never produces, and the trap is exactly what D1116 caught
+     * (`kernel heartbeat: no frame rendered for 8015 ms`, mainThread stuck at
+     * set_missionstate+0x250 from lvlManageMpGame+0x195). The run scope is true
+     * from the co-op stage load until this side is back at the front end, so a
+     * peer leaving cannot re-open the trap mid-run. It changes nothing about
+     * music: this code only runs for pairs the switch above does not handle. */
+    if (netCoopActive() || netCoopRunScope())
+    {
+        return;
+    }
+#endif
     while(1)
     {
         // error

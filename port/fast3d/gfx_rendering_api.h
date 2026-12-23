@@ -12,8 +12,19 @@ struct GfxClipParameters {
     bool invert_y;
 };
 
-enum FilteringMode { FILTER_NONE, FILTER_LINEAR, FILTER_THREE_POINT };
+/* Trilinear option (playtest 2026-10-03) */
+enum FilteringMode { FILTER_NONE, FILTER_LINEAR, FILTER_THREE_POINT, FILTER_TRILINEAR };
 enum MipmapFilteringMode { MIPMAP_DISABLED, MIPMAP_NEAREST, MIPMAP_LINEAR };
+
+/* D578: frame-interpolation present slots (gfx_opengl.cpp / gfx_pc.cpp), a
+ * ring: a game frame's passes go after the slots still waiting to be shown
+ * (D583). 8 = two game frames of 4 presents (240 Hz); allocated on first use. */
+#define GFX_INTERP_SLOTS 8
+
+/* Video.N64Lod: authored-mip upload channel (gfx_pc.cpp sets, gfx_opengl.cpp reads).
+ * Level < 0 = ordinary upload; >= 0 = upload as that GL mip level, cap chain at maxlevel. */
+extern int g_gfx_upload_level;
+extern int g_gfx_upload_maxlevel;
 
 struct GfxRenderingAPI {
     const char* (*get_name)(void);
@@ -29,11 +40,11 @@ struct GfxRenderingAPI {
     void (*select_texture)(int tile, uint32_t texture_id, bool linear_filter);
     void (*upload_texture)(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, bool gen_mipmaps);
     void (*set_sampler_parameters)(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt, bool mipmaps);
-    void (*set_depth_mode)(bool depth_test, bool depth_update, bool depth_compare, bool depth_source_prim, uint16_t zmode);
+    void (*set_depth_mode)(bool depth_test, bool depth_update, bool depth_compare, bool depth_source_prim, uint16_t zmode, int16_t depth_bias);
     void (*set_depth_range)(float znear, float zfar);
     void (*set_viewport)(int x, int y, int width, int height);
     void (*set_scissor)(int x, int y, int width, int height);
-    void (*set_use_alpha)(bool use_alpha, bool modulate);
+    void (*set_use_alpha)(bool use_alpha, bool modulate, bool additive);
     void (*draw_triangles)(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris);
     void (*init)(void);
     void (*on_resize)(void);
@@ -47,6 +58,9 @@ struct GfxRenderingAPI {
     bool (*start_draw_to_framebuffer)(int fb_id, float noise_scale);
     void (*copy_framebuffer)(int fb_dst, int fb_src, int left, int top, bool flip_y, bool use_back);
     void (*clear_framebuffer)(bool clear_color, bool clear_depth);
+    /* D579: scissored clear of one axis-aligned region of the BOUND target
+     * (x, y in GL bottom-up target pixels, as for set_scissor). */
+    void (*clear_region)(bool clear_color, bool clear_depth, int x, int y, int w, int h);
     void (*resolve_msaa_color_buffer)(int fb_id_target, int fb_id_source);
     void* (*get_framebuffer_texture_id)(int fb_id);
     void (*select_texture_fb)(int fb_id);

@@ -17,6 +17,15 @@
 #include "glass.h"
 #include "frametiming.h"
 #include "assets/obseg/text/LoptionE.h"
+#if defined(PORT)
+#include "portaddr.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1072 H6 / D1091 */
+#endif
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 
 #define WATCH_BACKGROUND_VERTEX_COUNT 30
 
@@ -65,6 +74,44 @@
 #else
 #define GE_WATCH_STICK_FASTUP(pad)   (joyGetStickY(pad) >= 0x47)
 #define GE_WATCH_STICK_FASTDOWN(pad) (joyGetStickY(pad) < -0x46)
+#endif
+
+#ifdef PORT
+/* v0.2.1 (user report: "watch menu sensitivity for wasd/controller"): D118d
+ * removed the N64 slam-the-stick fast scroll because digital sources peg
+ * past its threshold -- but that left |stickY| >= 0x46 with NO repeat at all
+ * (the latched path steps once per press), so holding W/S or a full stick
+ * press crawled one item per tap through the list. Restore fast navigation
+ * as a bounded auto-repeat: while the stick is held past the smooth-scroll
+ * band (0x1f..0x45, untouched), step one extra item every GE_WATCH_NAV_RATE
+ * frames after an initial GE_WATCH_NAV_DELAY hold. The first press still goes
+ * through the latched single-step path, so a tap behaves exactly as before.
+ * Returns -1 (up) / +1 (down) on repeat frames, 0 otherwise. */
+#define GE_WATCH_NAV_DELAY  15
+#define GE_WATCH_NAV_RATE   6
+static int s_watchNavHoldDir = 0;    /* -1 up, +1 down, 0 none */
+static int s_watchNavHoldFrames = 0;
+
+static s32 geWatchStickFastStep(void)
+{
+    int dir = 0;
+    if (joyGetStickY(PLAYER_1) >= 0x46)      dir = -1;
+    else if (joyGetStickY(PLAYER_1) <= -0x45) dir = 1;
+
+    if (dir != s_watchNavHoldDir) {
+        s_watchNavHoldDir = dir;
+        s_watchNavHoldFrames = 0;
+        return 0;   /* new direction: the latched press path already stepped */
+    }
+    if (dir == 0)
+        return 0;
+    if (++s_watchNavHoldFrames > GE_WATCH_NAV_DELAY &&
+        s_watchNavHoldFrames % GE_WATCH_NAV_RATE == 0)
+        return dir;
+    return 0;
+}
+#else
+static s32 geWatchStickFastStep(void) { return 0; }
 #endif
 
 // bss
@@ -756,9 +803,24 @@ void watch_screen0_navigation(void)
     {
         D_800409A4 = 0;
         set_missionstate(MISSION_STATE_0);
+#ifdef GE_ONLINE
+        /* D1072 H6 / D1091: a co-op abort sends MISSION_END (aborted) and has no
+         * Bond folder to delete (selected_folder_num is -1) */
+        if (netCoopSoloSetup())
+        {
+            netCoopMissionEndHost(2);
+            bossRunTitleStage();
+            mission_failed_or_aborted = TRUE;
+        }
+        else
+        {
+#endif
         bossRunTitleStage();
         mission_failed_or_aborted = TRUE;
         deleteCurrentSelectedFolder();
+#ifdef GE_ONLINE
+        }
+#endif
     }
 }
 
@@ -1106,6 +1168,19 @@ after_updown:
     {
         watch_inventory_cursor_pos += 1.0f;
     }
+
+#ifdef PORT
+    /* v0.2.1: bounded auto-repeat for a stick held past the smooth band
+     * (see geWatchStickFastStep). */
+    {
+        s32 fast = geWatchStickFastStep();
+        if (fast < 0 && g_curWatchItemIndex > 0 && !watch_item_is_actively_selected)
+            watch_inventory_cursor_pos += (f32) fast;
+        else if (fast > 0 && (s32) watch_inventory_cursor_pos < count - 1
+                 && !watch_item_is_actively_selected)
+            watch_inventory_cursor_pos += (f32) fast;
+    }
+#endif
 
     if (is_holding_less_than_10_up_on_stick() || is_holding_less_than_10_down_on_stick())
     {
@@ -1844,11 +1919,31 @@ Gfx *draw_abort_cancel_confirm(Gfx *gdl)
     s32 sp64;
     s32 sp60;
 
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
+#ifdef PORT
+    char *sp54;
+#else
     s32 sp54;
+#endif
+#ifdef PORT
+    char *sp50;
+#else
     s32 sp50;
+#endif
+#ifdef PORT
+    char *sp4C;
+#else
     s32 sp4C;
+#endif
 
     pFontFile = ptrFontBankGothic;
     pFontChars = ptrFontBankGothicChars;
@@ -1886,30 +1981,30 @@ Gfx *draw_abort_cancel_confirm(Gfx *gdl)
 
     if (watch_item_is_actively_selected != 0)
     {
-        textMeasure(&sp60, &sp64, sp54, pFontChars, pFontFile, 0);
+        textMeasure(&sp60, &sp64, PORT_N64PTR(char, sp54), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
-        gdl = textRender(gdl, &sp7C, &sp70, sp54, pFontChars, pFontFile, 0xA0FFA0F0, sp64, sp60, 0, 0);
+        gdl = textRender(gdl, &sp7C, &sp70, PORT_N64PTR(char, sp54), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xA0FFA0F0, sp64, sp60, 0, 0);
 
         if (D_800409A4 != 0)
         {
-            gdl = textRenderOutlined(gdl, &sp78, &sp6C, sp50, pFontChars, pFontFile, -1, 0x7000A0, viGetX(), viGetY(), 0, 0);
-            gdl = textRender(gdl, &sp74, &sp68, sp4C, pFontChars, pFontFile, 0xFF00B0, viGetX(), viGetY(), 0, 0);
+            gdl = textRenderOutlined(gdl, &sp78, &sp6C, PORT_N64PTR(char, sp50), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), -1, 0x7000A0, viGetX(), viGetY(), 0, 0);
+            gdl = textRender(gdl, &sp74, &sp68, PORT_N64PTR(char, sp4C), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xFF00B0, viGetX(), viGetY(), 0, 0);
         }
         else
         {
             if (D_800409A4 == 0)
             {
-                gdl = textRender(gdl, &sp78, &sp6C, sp50, pFontChars, pFontFile, 0xFF00B0, viGetX(), viGetY(), 0, 0);
-                gdl = textRenderOutlined(gdl, &sp74, &sp68, sp4C, pFontChars, pFontFile, -1, 0x7000A0, viGetX(), viGetY(), 0, 0);
+                gdl = textRender(gdl, &sp78, &sp6C, PORT_N64PTR(char, sp50), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xFF00B0, viGetX(), viGetY(), 0, 0);
+                gdl = textRenderOutlined(gdl, &sp74, &sp68, PORT_N64PTR(char, sp4C), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), -1, 0x7000A0, viGetX(), viGetY(), 0, 0);
             }
         }
     }
     else
     {
-        textMeasure(&sp60, &sp64, sp54, pFontChars, pFontFile, 0);
-        gdl = textRender(gdl, &sp7C, &sp70, sp54, pFontChars, pFontFile, 0x800080, sp64, sp60, 0, 0);
-        gdl = textRender(gdl, &sp78, &sp6C, sp50, pFontChars, pFontFile, 0x800080, viGetX(), viGetY(), 0, 0);
-        gdl = textRender(gdl, &sp74, &sp68, sp4C, pFontChars, pFontFile, 0x800080, viGetX(), viGetY(), 0, 0);
+        textMeasure(&sp60, &sp64, PORT_N64PTR(char, sp54), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
+        gdl = textRender(gdl, &sp7C, &sp70, PORT_N64PTR(char, sp54), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0x800080, sp64, sp60, 0, 0);
+        gdl = textRender(gdl, &sp78, &sp6C, PORT_N64PTR(char, sp50), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0x800080, viGetX(), viGetY(), 0, 0);
+        gdl = textRender(gdl, &sp74, &sp68, PORT_N64PTR(char, sp4C), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0x800080, viGetX(), viGetY(), 0, 0);
     }
 
     return gdl;
@@ -1918,14 +2013,30 @@ Gfx *draw_abort_cancel_confirm(Gfx *gdl)
 
 Gfx *draw_text_mission_status(Gfx *gdl)
 {
+#ifdef PORT
+    char *txtptr_1;
+#else
     s32 txtptr_1;
+#endif
+#ifdef PORT
+    char *txtptr_2;
+#else
     s32 txtptr_2;
+#endif
     s32 sp64;
     s32 sp60;
     s32 sp5C;
     s32 sp58;
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
     s32 sp4C;
     s32 joffset;
 
@@ -1945,10 +2056,10 @@ Gfx *draw_text_mission_status(Gfx *gdl)
     }
 
     gdl = microcode_constructor(gdl);
-    textMeasure(&sp5C, &sp58, txtptr_1, pFontChars, pFontFile, 0);
+    textMeasure(&sp5C, &sp58, PORT_N64PTR(char, txtptr_1), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
     sp64 = 0x51;
     sp60 = YOFFSET_MISSIONSTATUS;
-    gdl = textRender(gdl, &sp64, &sp60, txtptr_1, pFontChars, pFontFile, 0xFF00B0, sp58, sp5C, 0, 0);
+    gdl = textRender(gdl, &sp64, &sp60, PORT_N64PTR(char, txtptr_1), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xFF00B0, sp58, sp5C, 0, 0);
 
     if (j_text_trigger)
     {
@@ -1961,8 +2072,8 @@ Gfx *draw_text_mission_status(Gfx *gdl)
 
     sp64 = sp64 + sp58 + joffset + 4;
     sp60 = sp60 - sp5C;
-    textMeasure(&sp5C, &sp58, txtptr_2, pFontChars, pFontFile, 0);
-    gdl = textRender(gdl, &sp64, &sp60, txtptr_2, pFontChars, pFontFile, sp4C, sp58, sp5C, 0, 0);
+    textMeasure(&sp5C, &sp58, PORT_N64PTR(char, txtptr_2), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
+    gdl = textRender(gdl, &sp64, &sp60, PORT_N64PTR(char, txtptr_2), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), sp4C, sp58, sp5C, 0, 0);
     gdl = draw_abort_cancel_confirm(gdl);
 
     return gdl;
@@ -1976,13 +2087,25 @@ Gfx *empty_draw_function(Gfx *gdl) {
 
 Gfx *draw_text_q_watch_v201_beta(Gfx *gdl)
 {
+#ifdef PORT
+    char *txtptr;
+#else
     s32 txtptr;
+#endif
     s32 sp50;
     s32 sp4C;
     s32 sp48;
     s32 sp44;
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
     s32 joffset;
 
     txtptr = langGet(getStringID(LOPTIONS, OPTION_STR_2B_QWATCHVERSION_LF)); //q watch v2.01 beta
@@ -2002,8 +2125,8 @@ Gfx *draw_text_q_watch_v201_beta(Gfx *gdl)
     pFontFile = ptrFontBankGothic;
     pFontChars = ptrFontBankGothicChars;
     gdl = microcode_constructor(gdl);
-    textMeasure(&sp48, &sp44, txtptr, pFontChars, pFontFile, 0);
-    gdl = textRender(gdl, &sp50, &sp4C, txtptr, pFontChars, pFontFile, 0xFF00B0, sp44, sp48, 0, 0);
+    textMeasure(&sp48, &sp44, PORT_N64PTR(char, txtptr), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
+    gdl = textRender(gdl, &sp50, &sp4C, PORT_N64PTR(char, txtptr), PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xFF00B0, sp44, sp48, 0, 0);
     return gdl;
 }
 
@@ -2042,8 +2165,16 @@ Gfx* draw_current_hand_item_and_ammo(Gfx* gdl) {
     s32 sp88;
     s32 sp84;
     s32 sp80;
+#ifdef PORT
+    struct font *sp7C;
+#else
     s32 sp7C;
+#endif
+#ifdef PORT
+    struct fontchar *sp78;
+#else
     s32 sp78;
+#endif
     s32 temp_v0;
     s32 sp70;
     f32 sp6C;
@@ -2138,16 +2269,16 @@ Gfx* draw_current_hand_item_and_ammo(Gfx* gdl) {
 #else
     sp88 = 0xBC;
 #endif
-    textMeasure(&sp84, &sp80, text, sp78, sp7C, 0);
-    gdl = textRender(gdl, &sp8C, &sp88, text, sp78, sp7C, 0xFF00B0, sp80, sp84, 0, 0);
+    textMeasure(&sp84, &sp80, text, PORT_N64PTR(struct fontchar, sp78), PORT_N64PTR(struct font, sp7C), 0);
+    gdl = textRender(gdl, &sp8C, &sp88, text, PORT_N64PTR(struct fontchar, sp78), PORT_N64PTR(struct font, sp7C), 0xFF00B0, sp80, sp84, 0, 0);
 
 #if defined(LEFTOVERDEBUG)
     sp88 = 0xAA;
 #else
     sp88 = 0xC6;
 #endif
-    textMeasure(&sp84, &sp80, text2, sp78, sp7C, 0);
-    gdl = textRender(gdl, &sp8C, &sp88, text2, sp78, sp7C, 0xFF00B0, sp80, sp84, 0, 0);
+    textMeasure(&sp84, &sp80, text2, PORT_N64PTR(struct fontchar, sp78), PORT_N64PTR(struct font, sp7C), 0);
+    gdl = textRender(gdl, &sp8C, &sp88, text2, PORT_N64PTR(struct fontchar, sp78), PORT_N64PTR(struct font, sp7C), 0xFF00B0, sp80, sp84, 0, 0);
 
     return gdl;
 }
@@ -2318,12 +2449,24 @@ Gfx *draw_watch_inventory_page(Gfx *gdl, Mtx *param_2)
             s32 i;
             s32 textheight;
             s32 textwidth;
+#ifdef PORT
+            struct font *pFontFile2;
+#else
             s32 pFontFile2;
+#endif
+#ifdef PORT
+            struct fontchar *pFontChars2;
+#else
             s32 pFontChars2;
+#endif
             char string_builder_allocation[2000];
 
 #if defined(VERSION_JP) || defined(VERSION_EU)
+#ifdef PORT
+            struct font *pFontFile;
+#else
             s32 pFontFile;
+#endif
             s32 base_y;
             char formattedString[32];
 #endif
@@ -2377,20 +2520,28 @@ Gfx *draw_watch_inventory_page(Gfx *gdl, Mtx *param_2)
 
             gdl = microcode_constructor(gdl);
 
-            textMeasure(&textheight, &textwidth, string_builder_allocation, pFontChars2, pFontFile2, LINEHEIGHT());
+            textMeasure(&textheight, &textwidth, string_builder_allocation, PORT_N64PTR(struct fontchar, pFontChars2), PORT_N64PTR(struct font, pFontFile2), LINEHEIGHT());
 
             gdl = microcode_constructor_related_to_menus(gdl, 0x4E, WATCH_INV_BASE_Y(), textwidth + 0x4E, (LINEHEIGHT() * 5) + WATCH_INV_BASE_Y(), 0);
 
-            gdl = textRender(gdl, &x1, &y1, string_builder_allocation, pFontChars2, pFontFile2, 0xAA00B0, textwidth + 1, LINEHEIGHT() * 5, watch_inventory_text_y, LINEHEIGHT());
+            gdl = textRender(gdl, &x1, &y1, string_builder_allocation, PORT_N64PTR(struct fontchar, pFontChars2), PORT_N64PTR(struct font, pFontFile2), 0xAA00B0, textwidth + 1, LINEHEIGHT() * 5, watch_inventory_text_y, LINEHEIGHT());
 
             gdl = microcode_constructor_related_to_menus(gdl, 0x4B, temp_s0_3, textwidth + 0x52, (LINEHEIGHT() + temp_s0_3) - 2, 0x800050);
 
             {
 #if !defined(VERSION_JP) && !defined(VERSION_EU)
                 char formattedString[32];
+#ifdef PORT
+                struct font *pFontFile;
+#else
                 s32 pFontFile;
 #endif
+#endif
+#ifdef PORT
+                struct fontchar *pFontChars;
+#else
                 s32 pFontChars;
+#endif
                 s32 x2;
                 s32 y2;
                 char *invItemName;
@@ -2403,22 +2554,22 @@ Gfx *draw_watch_inventory_page(Gfx *gdl, Mtx *param_2)
 
                 gdl = microcode_constructor(gdl);
 
-                textMeasure(&y2, &x2, formattedString, pFontChars, pFontFile, 0);
+                textMeasure(&y2, &x2, formattedString, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
                 if (watch_inventory_text_is_settled != 0)
                 {
-                    textMeasure(&y2, &x2, invItemName, pFontChars, pFontFile, LINEHEIGHT());
+                    textMeasure(&y2, &x2, invItemName, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), LINEHEIGHT());
 
                     x1 = 0x4E;
                     y1 = (LINEHEIGHT() * 2) + WATCH_INV_BASE_Y();
 
                     if (D_800409C4 == 0)
                     {
-                        gdl = textRender(gdl, &x1, &y1, invItemName, pFontChars, pFontFile, 0xA0FFA0F0, x2, 0x64, 0, LINEHEIGHT());
+                        gdl = textRender(gdl, &x1, &y1, invItemName, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xA0FFA0F0, x2, 0x64, 0, LINEHEIGHT());
                     }
                     else
                     {
-                        gdl = textRenderOutlined(gdl, &x1, &y1, invItemName, pFontChars, pFontFile, -1, 0x7000A0, x2 + 1, 0x64, 0, LINEHEIGHT());
+                        gdl = textRenderOutlined(gdl, &x1, &y1, invItemName, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), -1, 0x7000A0, x2 + 1, 0x64, 0, LINEHEIGHT());
                     }
 
                     sub_GAME_7F0A8378();
@@ -2444,8 +2595,16 @@ Gfx *unused_draw_watch_inventory_page(Gfx *gdl, Mtx *param_2) {
     s32 sp5C;
     s32 sp58;
     s32 sp54;
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
 
     u16 *long_name;
     s32 temp_2;
@@ -2470,7 +2629,7 @@ Gfx *unused_draw_watch_inventory_page(Gfx *gdl, Mtx *param_2) {
         game_options_inventory_navigation();
         gdl = microcode_constructor(gdl);
 
-        textMeasure(&sp58, &sp54, long_name, pFontChars, pFontFile, 0);
+        textMeasure(&sp58, &sp54, long_name, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
         sp70 = ((s32) (0xAA - sp54) / 2) + 0x4B;
         temp_2 = sp70;
@@ -2483,16 +2642,16 @@ Gfx *unused_draw_watch_inventory_page(Gfx *gdl, Mtx *param_2) {
             sub_GAME_7F0A8378();
             if (D_800409C4 == 0)
             {
-                gdl = textRender(gdl, &sp70, &sp6C, long_name, pFontChars, pFontFile, 0xA0FFA0F0, sp54, 0x64, 0, 0);
+                gdl = textRender(gdl, &sp70, &sp6C, long_name, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xA0FFA0F0, sp54, 0x64, 0, 0);
             }
             else
             {
-                gdl = textRenderOutlined(gdl, &sp70, &sp6C, long_name, pFontChars, pFontFile, -1, 0x7000A0, sp54 + 1, 0x64, 0, 0);
+                gdl = textRenderOutlined(gdl, &sp70, &sp6C, long_name, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), -1, 0x7000A0, sp54 + 1, 0x64, 0, 0);
             }
         }
         else
         {
-            gdl = textRender(gdl, &sp70, &sp6C, long_name, pFontChars, pFontFile, 0xAA00B0, sp54, 0x64, 0, 0);
+            gdl = textRender(gdl, &sp70, &sp6C, long_name, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0xAA00B0, sp54, 0x64, 0, 0);
         }
 
     }
@@ -3176,7 +3335,11 @@ Gfx *sub_GAME_7F0A9AB8(Gfx *gdl)
 
 Gfx *display_text_buttons_dual_control(Gfx *gdl)
 {
+#ifdef PORT
+    char *textptr_aux;
+#else
     s32 textptr_aux;
+#endif
 
     gdl = microcode_constructor(gdl);
 
@@ -3209,11 +3372,11 @@ Gfx *display_text_buttons_dual_control(Gfx *gdl)
 
     if (joyGetButtons(PLAYER_1, Z_TRIG))
     {
-        gdl = draw_options_labels(gdl, 0x5A, YOFFSET_5, textptr_aux, -1, 1, 0x7000A0, 0, 0, 0x3000B0, 0);
+        gdl = draw_options_labels(gdl, 0x5A, YOFFSET_5, PORT_N64PTR(char, textptr_aux), -1, 1, 0x7000A0, 0, 0, 0x3000B0, 0);
     }
     else
     {
-        gdl = draw_options_labels(gdl, 0x5A, YOFFSET_5, textptr_aux, 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 0);
+        gdl = draw_options_labels(gdl, 0x5A, YOFFSET_5, PORT_N64PTR(char, textptr_aux), 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 0);
     }
 
     if ((g_CurrentPlayer->cur_player_control_type_0 == CONTROLLER_CONFIG_PLENTY) || (g_CurrentPlayer->cur_player_control_type_0 == CONTROLLER_CONFIG_DOMINO))
@@ -3225,7 +3388,7 @@ Gfx *display_text_buttons_dual_control(Gfx *gdl)
         textptr_aux = langGet(getStringID(LOPTIONS, OPTION_STR_06_LOOK_LF)); //look
     }
 
-    gdl = draw_options_labels(gdl, 0x5A, YOFFSET_4, textptr_aux, 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 0);
+    gdl = draw_options_labels(gdl, 0x5A, YOFFSET_4, PORT_N64PTR(char, textptr_aux), 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 0);
 
     if (joyGetButtons(1, A_BUTTON))
     {
@@ -3256,11 +3419,11 @@ Gfx *display_text_buttons_dual_control(Gfx *gdl)
 
     if (joyGetButtons(1, Z_TRIG))
     {
-        gdl = draw_options_labels(gdl, 0xE6, YOFFSET_5, textptr_aux, -1, 1, 0x7000A0, 0, 0, 0x3000B0, 1);
+        gdl = draw_options_labels(gdl, 0xE6, YOFFSET_5, PORT_N64PTR(char, textptr_aux), -1, 1, 0x7000A0, 0, 0, 0x3000B0, 1);
     }
     else
     {
-        gdl = draw_options_labels(gdl, 0xE6, YOFFSET_5, textptr_aux, 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 1);
+        gdl = draw_options_labels(gdl, 0xE6, YOFFSET_5, PORT_N64PTR(char, textptr_aux), 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 1);
     }
 
     if ((g_CurrentPlayer->cur_player_control_type_0 == CONTROLLER_CONFIG_PLENTY) || (g_CurrentPlayer->cur_player_control_type_0 == CONTROLLER_CONFIG_DOMINO))
@@ -3272,7 +3435,7 @@ Gfx *display_text_buttons_dual_control(Gfx *gdl)
         textptr_aux = langGet(getStringID(LOPTIONS, OPTION_STR_05_MOVE_LF)); //move
     }
 
-    gdl = draw_options_labels(gdl, 0xE6, YOFFSET_4, textptr_aux, 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 1);
+    gdl = draw_options_labels(gdl, 0xE6, YOFFSET_4, PORT_N64PTR(char, textptr_aux), 0xAA00B0, 0, -1, 0, 0, 0x3000B0, 1);
     return gdl;
 }
 
@@ -3369,7 +3532,12 @@ Gfx *draw_watch_controller(Gfx *gdl)
     }
     else
     {
+#ifdef PORT
+        /* D290: the (s32) cast truncates a 64-bit stack pointer. */
+        gdl = watchRenderControllerOpaque(gdl, &finalmtx, 1, watchTable, &contpadnum0);
+#else
         gdl = watchRenderControllerOpaque(gdl, &finalmtx, 1, (s32) watchTable, &contpadnum0);
+#endif
     }
 
     if (controllerCheckDualControllerTypesAllowed())
@@ -3409,7 +3577,15 @@ Gfx *draw_watch_controller(Gfx *gdl)
          * 
          * but it doesn't match for some reason.
          */
+#ifdef PORT
+        /* D290 (B class): a hand-encoded N64 G_MTX word does not decode as the
+         * same command in the PC Gfx layout; emit it through the macro (the
+         * form the comment above says it really is). */
+        cmd1 = gdl++;
+        gSPMatrix(cmd1, osVirtualToPhysical(perspmtx), G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+#else
         cmd1 = gdl++; cmd1->words.w0 = 0x01030040; cmd1->words.w1 = osVirtualToPhysical(perspmtx);
+#endif
 
         gdl = sub_GAME_7F0A6EE8(gdl);
         green = g_WatchBackgroundGreen;
@@ -3420,7 +3596,13 @@ Gfx *draw_watch_controller(Gfx *gdl)
         }
         else
         {
+#ifdef PORT
+            /* D441 (missed sibling of D290): the (s32) cast truncates a 64-bit
+             * stack pointer; latent while Windows thread stacks sit below 2 GiB. */
+            gdl = watchRenderControllerOpaque(gdl, &finalmtx, 1, &table2, &contpadnum1);
+#else
             gdl = watchRenderControllerOpaque(gdl, &finalmtx, 1, (s32) (&table2), &contpadnum1);
+#endif
         }
     }
 
@@ -3464,8 +3646,16 @@ Gfx *draw_watch_control_options_page(Gfx *gdl, Mtx *param_2) {
     s32 sp58;
     s32 sp54;
     s32 sp50;
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
 
     gdl = draw_background_health_and_armor(gdl, param_2, 0);
 
@@ -3490,14 +3680,14 @@ Gfx *draw_watch_control_options_page(Gfx *gdl, Mtx *param_2) {
             }
         }
 
-        textMeasure(&sp50, &sp54, textptr, pFontChars, pFontFile, 0);
+        textMeasure(&sp50, &sp54, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
         if ((watch_item_is_actively_selected != 0) && (controller_options_index == CONTROLLER_OPTIONS_INDEX_STYLE))
         {
-            gdl = textRenderOutlined(gdl, &sp5C, &sp58, textptr, pFontChars, pFontFile, phi_s1, 0x7000A0, sp54 + 1, sp50, 0, 0);
+            gdl = textRenderOutlined(gdl, &sp5C, &sp58, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), phi_s1, 0x7000A0, sp54 + 1, sp50, 0, 0);
         } else
         {
-            gdl = textRender(gdl, &sp5C, &sp58, textptr, pFontChars, pFontFile, phi_s1, sp54, sp50, 0, 0);
+            gdl = textRender(gdl, &sp5C, &sp58, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), phi_s1, sp54, sp50, 0, 0);
         }
 
         gdl = draw_controller_style_text(gdl);
@@ -3521,14 +3711,14 @@ Gfx *draw_watch_control_options_page(Gfx *gdl, Mtx *param_2) {
             }
         }
 
-        textMeasure(&sp50, &sp54, textptr, pFontChars, pFontFile, 0);
+        textMeasure(&sp50, &sp54, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
         if ((watch_item_is_actively_selected != 0) && (controller_options_index == CONTROLLER_OPTIONS_INDEX_INPUTS))
         {
-            gdl = textRenderOutlined(gdl, &sp5C, &sp58, textptr, pFontChars, pFontFile, phi_s1, 0x7000A0, sp54 + 1, sp50, 0, 0);
+            gdl = textRenderOutlined(gdl, &sp5C, &sp58, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), phi_s1, 0x7000A0, sp54 + 1, sp50, 0, 0);
         } else
         {
-            gdl = textRender(gdl, &sp5C, &sp58, textptr, pFontChars, pFontFile, phi_s1, sp54, sp50, 0, 0);
+            gdl = textRender(gdl, &sp5C, &sp58, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), phi_s1, sp54, sp50, 0, 0);
         }
 
     }
@@ -3766,8 +3956,16 @@ Gfx *draw_watch_game_options_page(Gfx *gdl, Mtx *param_2) {
     s32 sp4C;
     s32 sp48;
 
+#ifdef PORT
+    struct font *pFontFile;
+#else
     s32 pFontFile;
+#endif
+#ifdef PORT
+    struct fontchar *pFontChars;
+#else
     s32 pFontChars;
+#endif
 
     gdl = draw_background_health_and_armor(gdl, param_2, 0);
 
@@ -3795,15 +3993,15 @@ Gfx *draw_watch_game_options_page(Gfx *gdl, Mtx *param_2) {
             }
         }
 
-        textMeasure(&sp48, &sp4C, textptr, pFontChars, pFontFile, 0);
+        textMeasure(&sp48, &sp4C, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
         if ((watch_item_is_actively_selected != 0) && (game_options_index == 0))
         {
-            gdl = textRenderOutlined(gdl, &sp54, &sp50, textptr, pFontChars, pFontFile, sp5C, 0x7000A0, sp4C + 1, sp48, 0, 0);
+            gdl = textRenderOutlined(gdl, &sp54, &sp50, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), sp5C, 0x7000A0, sp4C + 1, sp48, 0, 0);
         }
         else
         {
-            gdl = textRender(gdl, &sp54, &sp50, textptr, pFontChars, pFontFile, sp5C, sp4C, sp48, 0, 0);
+            gdl = textRender(gdl, &sp54, &sp50, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), sp5C, sp4C, sp48, 0, 0);
         }
 
         sp5C = 0xFF00B0;
@@ -3822,15 +4020,15 @@ Gfx *draw_watch_game_options_page(Gfx *gdl, Mtx *param_2) {
             }
         }
 
-        textMeasure(&sp48, &sp4C, textptr, pFontChars, pFontFile, 0);
+        textMeasure(&sp48, &sp4C, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), 0);
 
         if ((watch_item_is_actively_selected != 0) && (game_options_index == 1))
         {
-            gdl = textRenderOutlined(gdl, &sp54, &sp50, textptr, pFontChars, pFontFile, sp5C, 0x7000A0, sp4C + 1, sp48, 0, 0);
+            gdl = textRenderOutlined(gdl, &sp54, &sp50, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), sp5C, 0x7000A0, sp4C + 1, sp48, 0, 0);
         }
         else
         {
-            gdl = textRender(gdl, &sp54, &sp50, textptr, pFontChars, pFontFile, sp5C, sp4C, sp48, 0, 0);
+            gdl = textRender(gdl, &sp54, &sp50, textptr, PORT_N64PTR(struct fontchar, pFontChars), PORT_N64PTR(struct font, pFontFile), sp5C, sp4C, sp48, 0, 0);
         }
 
         gdl = draw_toggle_options(gdl);

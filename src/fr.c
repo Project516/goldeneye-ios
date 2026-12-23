@@ -715,7 +715,29 @@ Gfx *viSetupCurrentPlayerView(Gfx *gdl)
 
     // Create both a floating-point matrix for the CPU side and a fixed-point matrix for the RSP.
     g_viProjectionMatrix = dynAllocateMatrix();
+#ifdef PORT
+    /* D211: Video.FovScale — widen the render FOV here, at the one per-frame
+     * chokepoint that feeds both the world (via the CPU-combined proj x view
+     * matrix) and the sky/full-screen layer. fovy is in degrees, so an
+     * angle-proportional scale (portFovScale, default 1.0f) matches the
+     * documented 60deg->75deg at 1.25. Composes with the per-frame aim-zoom
+     * rewrites of fovy for free. Default 1.0f => identical matrix, bit for
+     * bit. D222: the same widen (portScaleFovY, port/src/video.c) now also
+     * feeds currentPlayerSetPerspective at the viSet* call sites below, so
+     * frustum-cull planes and the fog/LOD distance scale stay calibrated to
+     * what's actually rendered instead of the narrower nominal FOV. */
+    {
+        extern f32 portScaleFovY(f32 fovy, s32 isTitleScreen);
+        extern s32 lvlGetCurrentStageToLoad(void);
+        /* Gameplay only: the front end (main menu / file / mission select /
+         * briefing) also renders through this path with stage == LEVELID_TITLE
+         * (lv.c lvlRender), and the menu 3D is authored at a fixed FOV. */
+        f32 frFovY = portScaleFovY(g_ViBackData->fovy, lvlGetCurrentStageToLoad() == LEVELID_TITLE);
+        guPerspectiveF(g_viProjectionMatrixF, &g_viPerspNorm, frFovY, g_ViBackData->aspect, g_ViBackData->znear, g_ViBackData->zfar, 1.0f);
+    }
+#else
     guPerspectiveF(g_viProjectionMatrixF, &g_viPerspNorm, g_ViBackData->fovy, g_ViBackData->aspect, g_ViBackData->znear, g_ViBackData->zfar, 1.0f);
+#endif
     guMtxF2L(g_viProjectionMatrixF, g_viProjectionMatrix);
 
     /** 
@@ -765,6 +787,12 @@ Gfx *viFillScreen(Gfx *gdl)
 
 Gfx *viSetupScreensForNumPlayers(Gfx *gdl)
 {
+#ifdef GE_ONLINE
+    /* D1069: a full-screen own view in a live online stage is the 1P layout */
+    extern int netplayFullViewLocal(s32 playernum);
+    s32 layoutCount = netplayFullViewLocal(get_cur_playernum()) ? 1 : getPlayerCount();
+#define getPlayerCount() layoutCount
+#endif
     gDPSetCycleType(gdl++, G_CYC_FILL);
     gDPSetScissor(gdl++, G_SC_NON_INTERLACE, 0, 0, viGetX(), viGetY());
     gDPSetFillColor(gdl++, ((GPACK_RGBA5551(0,0,0,1) << 16) | GPACK_RGBA5551(0,0,0,1)));
@@ -815,6 +843,9 @@ Gfx *viSetupScreensForNumPlayers(Gfx *gdl)
 
     return gdl;
 }
+#ifdef GE_ONLINE
+#undef getPlayerCount
+#endif
 
 void viSet800232A0(s32 arg0)
 {
@@ -908,17 +939,44 @@ void viSetUseZBuf(s32 usezbuf)
   g_ViBackData->usezbuf = usezbuf;
 }
 
+#ifdef PORT
+/* D222: currentPlayerSetPerspective feeds c_perspfovy, which
+ * currentPlayerSetCameraScale() (game/bondview.c) uses to derive the
+ * frustum-cull plane normals (c_cameratopnorm/c_cameraleftnorm) and the
+ * fog/LOD distance scale (c_scalelod/c_lodscalez, consumed by
+ * chrobjFogVisRangeRelated() et al. in game/propobj.c). Every viSet* below
+ * was calling it with the nominal g_ViBackData->fovy even though the actual
+ * render projection (this file, viSetupCurrentPlayerView) had already been
+ * widened by Video.FovScale — so at high FovScale, on-screen geometry near
+ * the edges (and the fog-based distance-visibility fade) got culled/faded
+ * as if the view were still narrow. Identity at FovScale=100. */
+static f32 frCullFovY(void)
+{
+    extern f32 portScaleFovY(f32 fovy, s32 isTitleScreen);
+    extern s32 lvlGetCurrentStageToLoad(void);
+    return portScaleFovY(g_ViBackData->fovy, lvlGetCurrentStageToLoad() == LEVELID_TITLE);
+}
+#endif
+
 void viSetFovY(f32 fovy)
 {
     g_ViBackData->fovy = fovy;
+#ifdef PORT
+    currentPlayerSetPerspective(g_ViBackData->znear, frCullFovY(), g_ViBackData->aspect);
+#else
     currentPlayerSetPerspective(g_ViBackData->znear, g_ViBackData->fovy, g_ViBackData->aspect);
+#endif
     currentPlayerSetCameraScale();
 }
 
 void viSetAspect(f32 aspect)
 {
     g_ViBackData->aspect = aspect;
+#ifdef PORT
+    currentPlayerSetPerspective(g_ViBackData->znear, frCullFovY(), g_ViBackData->aspect);
+#else
     currentPlayerSetPerspective(g_ViBackData->znear, g_ViBackData->fovy, g_ViBackData->aspect);
+#endif
     currentPlayerSetCameraScale();
 }
 
@@ -931,7 +989,11 @@ void viSetFov(f32 fovx, f32 fovy)
 {
     g_ViBackData->fovy = fovy;
     g_ViBackData->aspect = (f32) (fovx / fovy);
+#ifdef PORT
+    currentPlayerSetPerspective(g_ViBackData->znear, frCullFovY(), g_ViBackData->aspect);
+#else
     currentPlayerSetPerspective(g_ViBackData->znear, g_ViBackData->fovy, g_ViBackData->aspect);
+#endif
     currentPlayerSetCameraScale();
 }
 
@@ -939,7 +1001,11 @@ void viSetZRange(f32 near, f32 far)
 {
     g_ViBackData->znear = near;
     g_ViBackData->zfar = far;
+#ifdef PORT
+    currentPlayerSetPerspective(g_ViBackData->znear, frCullFovY(), g_ViBackData->aspect);
+#else
     currentPlayerSetPerspective(g_ViBackData->znear, g_ViBackData->fovy, g_ViBackData->aspect);
+#endif
     currentPlayerSetCameraScale();
 }
 
@@ -1028,7 +1094,7 @@ void indyGrabJpg32bit(void)
     }
 
     sprintf(buffer, "grab.%d.temp.Uix", *pgrabnum);
-    indycommHostSendDump((u8*)&buffer, (u8*)cfb_16, (viGetX() * viGetY() * 4));
+    indycommHostSendDump((u8*)&buffer, (u8*)&cfb_16, (viGetX() * viGetY() * 4));
 
     sprintf(buffer, "Uix2pix -xs%d grab.%d.temp.Uix", viGetX(), *pgrabnum);
     indycommHostSendCmd((u8*)&buffer);
@@ -1109,7 +1175,7 @@ void indyGrabRgb32bit(void)
     }
 
     sprintf(buffer, "grab.%d.temp.Uix", *pgrabnum);
-    indycommHostSendDump((u8*)&buffer, (u8*)cfb_16, (viGetX() * viGetY() * 4));
+    indycommHostSendDump((u8*)&buffer, (u8*)&cfb_16, (viGetX() * viGetY() * 4));
 
     sprintf(buffer, "Uix2pix -xs%d grab.%d.temp.Uix", viGetX(), *pgrabnum);
     indycommHostSendCmd((u8*)&buffer);

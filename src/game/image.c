@@ -1,4 +1,7 @@
 #include <ultra64.h>
+#ifdef PORT
+#include <stdio.h> /* D589 D589POOL probe only (decode-time full pool dump) */
+#endif
 #include "bondconstants.h"
 #include "image.h"
 #include "image_bank.h"
@@ -6,9 +9,53 @@
 #include <PR/R4300.h>
 #include "ramrom.h"
 #include "decompress.h"
+#if defined(PORT)
+#include "rommod.h"   /* mod-loader M1: capacity-class texture cap */
+#endif
+
+#ifdef PORT
+/* D615: HD texture packs (port/src/texpack.c) key replacements on the
+ * texture number, which only the game side knows; texLoad registers each
+ * pool allocation so the port renderer can map an imported tile back to it. */
+#include "texpack.h"
+#endif
 
 
 #define TEX_ALPHA_WEIGHT 961
+
+/* D219 (M-115, see docs/dev/findings.md): the two fast3d importer families
+ * disagree about the byte order of the texpool buffer, and the split is keyed
+ * on the GBI texture SIZE -- which corresponds 1:1 to the pixel format
+ * decoded at each call site below:
+ *
+ *   G_IM_SIZ_16b (RGBA16, RGB15-via-RGBA, IA16): import_texture_rgba16 /
+ *   import_texture_ia16 read the pool as manually big-endian bytes
+ *   ((addr[0]<<8)|addr[1]; intensity=addr[0], alpha=addr[1]). A native u16
+ *   store on this little-endian host is therefore read back byte-swapped,
+ *   so the decoder must store bswap16(value). This is what IMAGE_FIRE_0..14
+ *   (RGBA16) needed: without it, fire particles render blue/purple (M-87/
+ *   M-108); with it, GE_TEXDUMP PPM captures went from B-dominant to
+ *   R-dominant with a clean fire animation (M-113).
+ *
+ *   G_IM_SIZ_32b (RGBA32, RGB24): import_texture_rgba32 does PD_BE32() on a
+ *   NATIVE u32 load -- it expects the pool to hold native-order words. A
+ *   store-time swap inverts those colors instead (M-114 regression: muzzle
+ *   flash blue, ammo HUD pink).
+ *
+ * compmethod is NOT a distinguisher (the fire frames span LOOKUP/RLE/
+ * HUFFMANBLUR/RLELOOKUP); format is, and every call site already routes by
+ * TEXFORMAT_*, so the scoping lives here. Offline ROM census
+ * (scratch/d219_census.txt) confirms the non-zlib 16-bit wide-pixel images
+ * are exactly IMAGE_FIRE_0..14 + texnum 1198-1201 (RGBA16), 2430 (IA16),
+ * 2510-2523 (RGB15); every ammo/flare/crosshair/muzzle-flash wide-pixel
+ * image is RGBA32. The blanket M-113 swap hit both families and caused
+ * M-114; this format-scoped version fixes the 16-bit family only. */
+#ifdef PORT
+#define PORT_PIXEL16(x) __builtin_bswap16((unsigned short)(x))
+#else
+#define PORT_PIXEL16(x) (x)
+#endif
+#define PORT_PIXEL32(x) (x) /* 32b importer expects native words -- see above */
 
 // bss
 //8008C720
@@ -125,7 +172,14 @@ s32 D_800492E4[] =
 
 //D:80049300
 //need way to calculate size at compile time from external data
+#ifdef PORT
+/* Mod-loader M1: the ROM table under its own name; the game reads it through
+ * the g_Textures pointer below (image.h), which a drop-in mod repoints at its
+ * own exactly-sized table (port/src/rommod.c). Contents unchanged. */
+struct image_entry g_Textures_rom[] = {
+#else
 struct image_entry g_Textures[] = {
+#endif
     #include <assets/images.def>
 #ifdef PORT
     {0xFFFF, HIT_DEFAULT, HIT_DEFAULT, 0, 0, 0, 0}
@@ -134,6 +188,9 @@ struct image_entry g_Textures[] = {
 #endif
 };
 #undef IMAGE
+#ifdef PORT
+struct image_entry *g_Textures = g_Textures_rom;
+#endif
 
 
 void nullsub_41(s32 arg0) {
@@ -224,6 +281,19 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
         palette[i] = texReadBits(16);
     }
 
+#ifdef PORT
+    /* TEMP D217 (M-89 lead a): log the palette bytes as decoded straight off
+     * the bitstream, keyed by texture number, so a run on BUNKER1 and a run
+     * on FACILITY can be diffed to see whether the SAME texnum yields the
+     * SAME palette[0] -- if not, the divergence is upstream of texInflateZlib
+     * (ROM offset table / bitstream source), not the runtime TLUT-address
+     * math (already ruled out, see findings.md D217 M-89). */
+    if (getenv("GE_D217TEX"))
+        osSyncPrintf("D217TEX texnum=%d format=%d numcolours=%d pal0=%04x pal1=%04x\n",
+                     (int)arg4->rightpos->texturenum, (int)format, (int)numcolours,
+                     (unsigned)palette[0], (unsigned)(numcolours > 1 ? palette[1] : 0));
+#endif
+
     foundthething = FALSE;
 
     for (j = 0; j < numimages; j++)
@@ -253,6 +323,56 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
 
         decompressdata(img_curpos, &scratch2, (struct huft *)&scratch);
         imagebytesout = texAlignIndices(scratch2, width, height, format, &dst[totalbytesout]);
+#ifdef PORT
+        /* D589 pin probe: companion to the non-zlib D589SRC/D589DST dumps --
+         * for the first ~60 zlib texture files, print the first 32 bytes of
+         * the DECOMPRESSED scratch and of the POOL just written, so a
+         * same-seed A/B localizes whether a platform divergence enters at
+         * the zlib output, the pool write, or after the write (memory view).
+         * Diagnostic-only, inert unless GE_ZLIBDUMP is set; print only. */
+        if (j == 0)
+        {
+            static int s_zdump = -1;
+            if (s_zdump < 0)
+                s_zdump = getenv("GE_ZLIBDUMP") ? 60 : 0;
+            if (s_zdump-- > 0)
+            {
+                int k;
+                osSyncPrintf("ZDUMP texnum=%d fmt=%d w=%d h=%d scratch=",
+                             (int)arg4->rightpos->texturenum, (int)format, (int)width, (int)height);
+                for (k = 0; k < 32; k++)
+                    osSyncPrintf(" %02x", (unsigned)scratch2[k]);
+                osSyncPrintf(" pool=");
+                for (k = 0; k < 32; k++)
+                    osSyncPrintf(" %02x", (unsigned)dst[totalbytesout + k]);
+                osSyncPrintf("\n");
+            }
+        }
+        /* D589 pin probe (session D+): FULL decoded-image pool dump at DECODE
+         * time (zlib path -- post-texAlignIndices, pre-swap), the companion
+         * to the non-zlib D589POOL dump above. Same env gate, same
+         * address-keyed naming (texdump/d_z_<texnum>.bin). */
+        if (j == 0)
+        {
+            static int s_d589poolz = -1;
+            if (s_d589poolz < 0)
+                s_d589poolz = getenv("GE_D589POOL") ? 300 : 0;
+            if (s_d589poolz-- > 0)
+            {
+                char pn[64];
+                snprintf(pn, sizeof pn, "texdump/d_z_%d.bin", (int)arg4->rightpos->texturenum);
+                FILE* pf = fopen(pn, "wb");
+                if (pf)
+                {
+                    fwrite(&dst[totalbytesout], 1, (size_t)imagebytesout, pf);
+                    fclose(pf);
+                }
+                osSyncPrintf("D589POOL z texnum=%d addr=%p bytes=%d\n",
+                             (int)arg4->rightpos->texturenum, (void *)&dst[totalbytesout],
+                             (int)imagebytesout);
+            }
+        }
+#endif
         texSetBitstring(rzipGetSomething());
 
         if ((arg2 == 1) && (forcenumimages > 0))
@@ -368,8 +488,7 @@ s32 texAlignIndices(u8 *src, s32 width, s32 height, s32 format, u8 *dst)
         }
 
 #ifdef PORT
-        /* Align without dropping the pointer's high half. */
-        outptr = (u8 *)(((uintptr_t)outptr + 7) & ~(uintptr_t)7);
+        outptr = (u8 *)(((uintptr_t)outptr + 7) & ~7);
 #else
         outptr = (u8 *)(((u32)outptr + 7) & ~7);
 #endif
@@ -916,6 +1035,44 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
             return 0;
         }
 
+#ifdef PORT
+        /* D219 (docs/dev/findings.md): diagnostic-only, inert unless
+         * GE_D219RAW is set. Log the bitstream header for every non-zlib
+         * wide-pixel image (RGBA32/RGBA16/RGB24/RGB15/IA16) so a session can
+         * cross-reference any suspect texture's format/compmethod against the
+         * offline ROM census (scratch/d219_census.txt) without a texnum-range
+         * filter. No behavior change -- print only. */
+        if (getenv("GE_D219RAW") && format <= TEXFORMAT_IA16)
+        {
+            osSyncPrintf("D219RAW texnum=%d format=%d width=%d height=%d compmethod=%d i=%d\n",
+                         (int)g_TexNumToLoad, (int)format, (int)width, (int)height, (int)compmethod, (int)i);
+        }
+        /* D589 next-step (docs/dev/findings.md): diagnostic-only, inert
+         * unless GE_TEXSRC is set. Log the first 32 SOURCE bytes (payload
+         * start, pre-decode) of the first image of every non-zlib RZ file,
+         * so a same-seed A/B can compare the bitstream region on both
+         * platforms: the pool-side GE_TEXRAW dumps are a clean per-word
+         * reversal (rev32) on arm64, and this tells us whether the source
+         * region is already reversed (upstream) or the write is.
+         * No behavior change -- print only. */
+        if (i == 0)
+        {
+            static int s_d589src = -1;
+            if (s_d589src < 0)
+                s_d589src = getenv("GE_TEXSRC") ? 500 : 0;
+            if (s_d589src-- > 0)
+            {
+                const u8 *pp = (const u8 *)img_curpos;
+                int k;
+                osSyncPrintf("D589SRC texnum=%d fmt=%d w=%d h=%d cm=%d src=",
+                             (int)g_TexNumToLoad, (int)format, (int)width, (int)height, (int)compmethod);
+                for (k = 0; k < 32; k++)
+                    osSyncPrintf(" %02x", (unsigned)pp[k]);
+                osSyncPrintf("\n");
+            }
+        }
+#endif
+
         switch (compmethod)
         {
             case TEXCOMPMETHOD_UNCOMPRESSED0:
@@ -1009,6 +1166,76 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
                     // Hang forever!
                 };
         }
+
+#ifdef PORT
+        /* D219: dump the first row of decoded texels exactly as stored in the
+         * pool (post-PORT_PIXEL16, i.e. byte-swapped on PORT for the 16-bit
+         * family -- the bytes import_texture_rgba16/ia16 read back). Covers
+         * every 16-bit wide-pixel format, no texnum filter. Diagnostic-only. */
+        if (getenv("GE_D219RAW") &&
+            (format == TEXFORMAT_RGBA16 || format == TEXFORMAT_RGB15 || format == TEXFORMAT_IA16))
+        {
+            u16 *p16 = (u16 *)&dst[totalbytesout];
+            s32 dbgk;
+            osSyncPrintf("D219RAW decoded texnum=%d format=%d compmethod=%d width=%d height=%d pixels:",
+                         (int)g_TexNumToLoad, (int)format, (int)compmethod, (int)width, (int)height);
+            for (dbgk = 0; dbgk < 12 && dbgk < width * height; dbgk++)
+                osSyncPrintf(" %04x", (unsigned)p16[dbgk]);
+            osSyncPrintf("\n");
+        }
+        /* D589 next-step (docs/dev/findings.md): companion to GE_TEXSRC --
+         * dump the first 32 POOL bytes (post-decode, pre-swap/shrink) of the
+         * first image of every non-zlib RZ file, so a same-seed A/B tells us
+         * which pool writes (if any) diverge between platforms. The source
+         * bytes (GE_TEXSRC) are byte-identical on both; this shows the
+         * decoded output. Diagnostic-only, inert unless GE_TEXSRC is set.
+         * No behavior change -- print only. */
+        if (i == 0)
+        {
+            static int s_d589dst = -1;
+            if (s_d589dst < 0)
+                s_d589dst = getenv("GE_TEXSRC") ? 500 : 0;
+            if (s_d589dst-- > 0)
+            {
+                const u8 *oo = &dst[totalbytesout];
+                int k;
+                osSyncPrintf("D589DST texnum=%d fmt=%d w=%d h=%d cm=%d dst=",
+                             (int)g_TexNumToLoad, (int)format, (int)width, (int)height, (int)compmethod);
+                for (k = 0; k < 32; k++)
+                    osSyncPrintf(" %02x", (unsigned)oo[k]);
+                osSyncPrintf("\n");
+            }
+        }
+        /* D589 pin probe (session D+): FULL decoded-image pool dump at DECODE
+         * time (non-zlib path), so a same-seed A/B tells a writer-side
+         * divergence (pool already rev32 the instant the decode writes it)
+         * from a later clobber (pool correct at decode, rev32 at import time).
+         * The 32-byte D589DST/ZDUMP windows above are too narrow to settle
+         * that. Writes texdump/d_nz_<texnum>.bin and logs the pool address
+         * (host pointer, comparable to GE_TEXI's addr=) so the bin can be
+         * matched to the import-time rNNN bin by address. Diagnostic-only,
+         * inert unless GE_D589POOL. */
+        if (i == 0)
+        {
+            static int s_d589pool = -1;
+            if (s_d589pool < 0)
+                s_d589pool = getenv("GE_D589POOL") ? 300 : 0;
+            if (s_d589pool-- > 0)
+            {
+                char pn[64];
+                snprintf(pn, sizeof pn, "texdump/d_nz_%d.bin", (int)g_TexNumToLoad);
+                FILE* pf = fopen(pn, "wb");
+                if (pf)
+                {
+                    fwrite(&dst[totalbytesout], 1, (size_t)imagebytesout, pf);
+                    fclose(pf);
+                }
+                osSyncPrintf("D589POOL nz texnum=%d addr=%p bytes=%d\n",
+                             (int)g_TexNumToLoad, (void *)&dst[totalbytesout],
+                             (int)imagebytesout);
+            }
+        }
+#endif
 
         if (arg2 == 1 && forcenumimages > 0)
         {
@@ -1666,16 +1893,18 @@ void texReadAlphaBits(u8 *image,s32 count)
 s32 texReadUncompressed(u8 *dst, s32 width, s32 height, s32 format)
 {
 #ifdef PORT
-	/* D197: the dst16/dst8 rounding below was already widened; this one was
-	 * missed and truncates the destination pointer. */
+	/* MACOS-TEXALIGN: aligning a host pointer through u32 truncates it -- on arm64 dst is
+	 * ~0x1000_70xx_xxxx and these would become unbased 0x70xx_xxxx, then be
+	 * written through. Align at full pointer width instead. Identical result
+	 * where pointers are 32-bit. NOTE: currently unreachable on the PC port --
+	 * textures come from the pre-converted pccg sidecars, and a GE_D303 probe
+	 * over a full level boot recorded zero calls -- so this is latent, fixed
+	 * defensively rather than in response to an observed fault. */
 	u32 *dst32 = (u32 *)(((uintptr_t)dst + 0xf) & ~(uintptr_t)0xf);
-#else
-	u32 *dst32 = (u32 *)(((u32)dst + 0xf) & ~0xf);
-#endif
-#ifdef PORT
 	u16 *dst16 = (u16 *)(((uintptr_t)dst + 7) & ~(uintptr_t)7);
 	u8 *dst8 = (u8 *)(((uintptr_t)dst + 7) & ~(uintptr_t)7);
 #else
+	u32 *dst32 = (u32 *)(((u32)dst + 0xf) & ~0xf);
 	u16 *dst16 = (u16 *)(((u32)dst + 7) & ~7);
 	u8 *dst8 = (u8 *)(((u32)dst + 7) & ~7);
 #endif
@@ -1686,8 +1915,9 @@ s32 texReadUncompressed(u8 *dst, s32 width, s32 height, s32 format)
 	case TEXFORMAT_RGBA32:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst32[x] = texReadBits(16) << 16;
-				dst32[x] |= texReadBits(16);
+				u32 px = texReadBits(16) << 16;
+				px |= texReadBits(16);
+				dst32[x] = PORT_PIXEL32(px);
 			}
 
 			dst32 += (width + 3) & 0xffc;
@@ -1697,7 +1927,7 @@ s32 texReadUncompressed(u8 *dst, s32 width, s32 height, s32 format)
 	case TEXFORMAT_RGB24:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst32[x] = texReadBits(24) << 8 | 0xff;
+				dst32[x] = PORT_PIXEL32(texReadBits(24) << 8 | 0xff);
 			}
 
 			dst32 += (width + 3) & 0xffc;
@@ -1708,7 +1938,7 @@ s32 texReadUncompressed(u8 *dst, s32 width, s32 height, s32 format)
 	case TEXFORMAT_IA16:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst16[x] = texReadBits(16);
+				dst16[x] = PORT_PIXEL16(texReadBits(16));
 			}
 
 			dst16 += (width + 3) & 0xffc;
@@ -1718,7 +1948,7 @@ s32 texReadUncompressed(u8 *dst, s32 width, s32 height, s32 format)
 	case TEXFORMAT_RGB15:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst16[x] = texReadBits(15) << 1 | 1;
+				dst16[x] = PORT_PIXEL16(texReadBits(15) << 1 | 1);
 			}
 
 			dst16 += (width + 3) & 0xffc;
@@ -1779,7 +2009,7 @@ s32 texChannelsToPixels(u8 *src, s32 width, s32 height, u8 *dst, s32 format)
             {
                 for (x = 0; x < width; x++)
                 {
-                    dst32[x] = src[pos] << 24 | src[pos + mult] << 16 | src[pos + mult * 2] << 8 | src[pos + mult * 3];
+                    dst32[x] = PORT_PIXEL32(src[pos] << 24 | src[pos + mult] << 16 | src[pos + mult * 2] << 8 | src[pos + mult * 3]);
                     pos++;
                 }
 
@@ -1793,7 +2023,7 @@ s32 texChannelsToPixels(u8 *src, s32 width, s32 height, u8 *dst, s32 format)
             {
                 for (x = 0; x < width; x++)
                 {
-                    dst32[x] = src[pos] << 24 | src[pos + mult] << 16 | src[pos + mult * 2] << 8 | 0xff;
+                    dst32[x] = PORT_PIXEL32(src[pos] << 24 | src[pos + mult] << 16 | src[pos + mult * 2] << 8 | 0xff);
                     pos++;
                 }
 
@@ -1807,7 +2037,7 @@ s32 texChannelsToPixels(u8 *src, s32 width, s32 height, u8 *dst, s32 format)
             {
                 for (x = 0; x < width; x++)
                 {
-                    dst16[x] = src[pos] << 11 | src[pos + mult] << 6 | src[pos + mult * 2] << 1 | src[pos + mult * 3];
+                    dst16[x] = PORT_PIXEL16(src[pos] << 11 | src[pos + mult] << 6 | src[pos + mult * 2] << 1 | src[pos + mult * 3]);
                     pos++;
                 }
 
@@ -1821,7 +2051,7 @@ s32 texChannelsToPixels(u8 *src, s32 width, s32 height, u8 *dst, s32 format)
             {
                 for (x = 0; x < width; x++)
                 {
-                    dst16[x] = src[pos] << 8 | src[pos + mult];
+                    dst16[x] = PORT_PIXEL16(src[pos] << 8 | src[pos + mult]);
                     pos++;
                 }
 
@@ -1835,7 +2065,7 @@ s32 texChannelsToPixels(u8 *src, s32 width, s32 height, u8 *dst, s32 format)
             {
                 for (x = 0; x < width; x++)
                 {
-                    dst16[x] = src[pos] << 11 | src[pos + mult] << 6 | src[pos + mult * 2] << 1 | 1;
+                    dst16[x] = PORT_PIXEL16(src[pos] << 11 | src[pos + mult] << 6 | src[pos + mult * 2] << 1 | 1);
                     pos++;
                 }
 
@@ -1943,7 +2173,7 @@ s32 texInflateLookup(s32 width, s32 height, u8 *dst, u8 *lookup, s32 numcolours,
 	case TEXFORMAT_RGBA32:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst32[x] = lookup32[texReadBits(bitspercolour)];
+				dst32[x] = PORT_PIXEL32(lookup32[texReadBits(bitspercolour)]);
 			}
 
 			dst32 += (width + 3) & 0xffc;
@@ -1953,7 +2183,7 @@ s32 texInflateLookup(s32 width, s32 height, u8 *dst, u8 *lookup, s32 numcolours,
 	case TEXFORMAT_RGB24:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst32[x] = lookup32[texReadBits(bitspercolour)] << 8;
+				dst32[x] = PORT_PIXEL32(lookup32[texReadBits(bitspercolour)] << 8);
 			}
 
 			dst32 += (width + 3) & 0xffc;
@@ -1964,7 +2194,7 @@ s32 texInflateLookup(s32 width, s32 height, u8 *dst, u8 *lookup, s32 numcolours,
 	case TEXFORMAT_IA16:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst16[x] = lookup16[texReadBits(bitspercolour)];
+				dst16[x] = PORT_PIXEL16(lookup16[texReadBits(bitspercolour)]);
 			}
 
 			dst16 += (width + 3) & 0xffc;
@@ -1974,7 +2204,7 @@ s32 texInflateLookup(s32 width, s32 height, u8 *dst, u8 *lookup, s32 numcolours,
 	case TEXFORMAT_RGB15:
 		for (y = 0; y < height; y++) {
 			for (x = 0; x < width; x++) {
-				dst16[x] = lookup16[texReadBits(bitspercolour)] << 1 | 1;
+				dst16[x] = PORT_PIXEL16(lookup16[texReadBits(bitspercolour)] << 1 | 1);
 			}
 
 			dst16 += (width + 3) & 0xffc;
@@ -2063,11 +2293,11 @@ s32 texInflateLookupFromBuffer(u8 *src, s32 width, s32 height, u8 *dst, u8 *look
                 {
                     if (numcolours <= 256)
                     {
-                        dst32[x] = lookup32[src8[x]];
+                        dst32[x] = PORT_PIXEL32(lookup32[src8[x]]);
                     }
                     else
                     {
-                        dst32[x] = lookup32[src16[x]];
+                        dst32[x] = PORT_PIXEL32(lookup32[src16[x]]);
                     }
                 }
 
@@ -2085,11 +2315,11 @@ s32 texInflateLookupFromBuffer(u8 *src, s32 width, s32 height, u8 *dst, u8 *look
                 {
                     if (numcolours <= 256)
                     {
-                        dst32[x] = lookup32[src8[x]] << 8 | 0xff;
+                        dst32[x] = PORT_PIXEL32(lookup32[src8[x]] << 8 | 0xff);
                     }
                     else
                     {
-                        dst32[x] = lookup32[src16[x]] << 8 | 0xff;
+                        dst32[x] = PORT_PIXEL32(lookup32[src16[x]] << 8 | 0xff);
                     }
                 }
 
@@ -2108,11 +2338,11 @@ s32 texInflateLookupFromBuffer(u8 *src, s32 width, s32 height, u8 *dst, u8 *look
                 {
                     if (numcolours <= 256)
                     {
-                        dst16[x] = lookup16[src8[x]];
+                        dst16[x] = PORT_PIXEL16(lookup16[src8[x]]);
                     }
                     else
                     {
-                        dst16[x] = lookup16[src16[x]];
+                        dst16[x] = PORT_PIXEL16(lookup16[src16[x]]);
                     }
                 }
 
@@ -2130,11 +2360,11 @@ s32 texInflateLookupFromBuffer(u8 *src, s32 width, s32 height, u8 *dst, u8 *look
                 {
                     if (numcolours <= 256)
                     {
-                        dst16[x] = lookup16[src8[x]] << 1 | 1;
+                        dst16[x] = PORT_PIXEL16(lookup16[src8[x]] << 1 | 1);
                     }
                     else
                     {
-                        dst16[x] = lookup16[src16[x]] << 1 | 1;
+                        dst16[x] = PORT_PIXEL16(lookup16[src16[x]] << 1 | 1);
                     }
                 }
 
@@ -2325,10 +2555,26 @@ void texBlur(u8 *pixels, s32 width, s32 height, s32 method, s32 chansize)
 
 void texInitPool(struct texpool *arg0, u8 *arg1, s32 arg2)
 {
+    u8 *endbuf = arg1 + arg2;
+#ifdef PORT
+    /* D217 (M-90): the whole texture-layout scheme assumes the arena base is
+     * 8-byte aligned. texAlignIndices pads each index row to an ABSOLUTE
+     * 8-byte boundary, and the model-DL TLUT loads address the palette at
+     * tex->data + len (texGetDepthAndSize), where len is a formula that only
+     * matches the real layout when rows start 8-aligned -- i.e. when leftpos
+     * stays 8-aligned for life (header += 8, every inflate size is 8-multiple).
+     * On N64 the memp bump allocations feeding these pools happened to be
+     * 8-multiples so bases were aligned; PC pointer bloat broke that (e.g.
+     * weapon buffers land %8==4), shifting the palette inside the allocation
+     * while LoadTLUT still reads the N64 offset -- solid wrong-colour tiles
+     * (the D217 green grip). Round the base up to 8; a no-op on N64. The end
+     * stays at the original buffer limit (the pool loses <= 7 bytes). */
+    arg1 = (u8 *)(((uintptr_t)arg1 + 7) & ~(uintptr_t)7);
+#endif
     arg0->start = arg1;
-	arg0->end = (struct tex *)(arg1 + arg2);
+	arg0->end = (struct tex *)endbuf;
     arg0->leftpos = arg1;
-    arg0->rightpos = (struct tex *)(arg1 + arg2);
+    arg0->rightpos = (struct tex *)endbuf;
 }
 
 
@@ -2383,9 +2629,7 @@ void texLoadFromDisplayList(Gfx *gdl, struct texpool *arg1)
 #endif
         {
 #ifdef PORT
-            /* bytes is a real pointer into the display list; (s32) drops its
-             * high half. Plain pointer arithmetic is identical on N64. */
-            texLoad((u32 *)(bytes + 4), arg1);
+            texLoad((u32 *)((uintptr_t)bytes + 4), arg1);
 #else
             texLoad((u32 *)((s32)bytes + 4), arg1);
 #endif
@@ -2477,14 +2721,6 @@ void texLoad(s32 *updateword, struct texpool *pool)
 
         if (TRUE)
         {
-#ifdef PORT
-            /* TEMP D66: catch oversized texLoad ROM reads. */
-            if (getenv("GE_D63"))
-                osSyncPrintf("D66 texLoad texnum=%d thisoff=%08x nextoff=%08x size=%08x compbuf=%p\n",
-                             g_TexNumToLoad, thisoffset, nextoffset,
-                             (unsigned)(((u32)(nextoffset - thisoffset) + 0x1f) >> 4 << 4),
-                             (void *)alignedcompbuffer);
-#endif
             // Copy the compressed texture to RAM
             romCopy(alignedcompbuffer,
                     (u32) &_imagesSegmentRomStart + (thisoffset & 0xfffffff8),
@@ -2532,6 +2768,12 @@ void texLoad(s32 *updateword, struct texpool *pool)
             }
 
             pool->leftpos += bytesout;
+
+#ifdef PORT
+            /* D615: inert unless Video.TexturePack names a pack
+             * (port/src/texpack.c). */
+            texpackRegister(tex->data, (s32)tex->texturenum);
+#endif
         }
 
         texFreeBytesInBuffer(pool);
@@ -2550,7 +2792,14 @@ void texLoadFromModelFileHeader(ModelFileHeader* arg0, struct texpool* arg1)
 
     for (i = 0; i < arg0->numtextures; i++)
     {
+#ifdef PORT
+        /* Mod-loader M1 (capacity class): a drop-in mod's texture table may
+         * extend past the compiled MAX_TEXTURES; rommodTextureCap() returns
+         * MAX_TEXTURES unchanged in vanilla. */
+        if ((s32)textures[i].TextureID < (s32)rommodTextureCap(MAX_TEXTURES))
+#else
         if ((s32)textures[i].TextureID < (s32)MAX_TEXTURES)
+#endif
         {
             texLoad(&textures[i], arg1);
         }

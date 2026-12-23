@@ -1,6 +1,3 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <ultra64.h>
 #include <PR/gbi.h>
 #include <bondgame.h>
@@ -33,8 +30,119 @@
 #include "player.h"
 #include "propobj.h"
 #include "stan.h"
+
+#ifdef GE_ONLINE
+#include "bondview.h"    /* getCurrentPlayerProp (the hearing-path noiser) */
+#include <net/coopai.h>  /* D1061 (D1054 piece 3): the AI target sidecar */
+#include <net/coopmode.h> /* D1072 H4: co-op anim pass */
+#include <net/netchr.h>  /* D1077 H8: co-op client guard-damage fence */
+#endif
+
 #include "model.h"
 #include "tex.h"
+
+/* MACOS-ADDR-WINDOW/M2: animation_table_ptrs1/2 slots and vtxstore_allocate() results hold
+ * N64/window addresses as s32; re-base where they become pointers. Identity at
+ * PORT_ADDR_BASE == 0. */
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
+
+#ifdef PORT
+#include <stdio.h>
+#include <stdlib.h>
+#include "drawdistgameplay.h"
+/* GE_D193A=1 — per-second locomotion telemetry for one/all scripted chrs
+ * (D193: "AI travels slower than N64" — the frame clock was ruled out in
+ * M-80, so measure the anim-root-motion path directly). For each ticked
+ * chr, once per wall-second: chrnum, actiontype, distance travelled in
+ * world units over the last second (= travel speed), and the scalars that
+ * feed the root-motion extraction in modelSetAnimFrame2WithChrStuff
+ * (model.c:3060+): scale, anim_translation_scale, animrate, playspeed,
+ * speed, endframe, plus g_GlobalTimerDelta for reference. Optionally
+ * GE_D193A_CHR=<n> restricts output to that chrnum. Test-only, env-gated. */
+static int d193a_mode = -1;
+static int d193a_only = -1;
+struct D193aSlot { s16 chrnum; u8 used; f32 px, py, pz, accdist; OSTime t0;
+                   u32 ticks, moved, frozen; };
+static struct D193aSlot d193a_slots[48];
+static struct D193aSlot *d193aSlot(s16 n) {
+    int free = -1;
+    for (int i = 0; i < 48; i++) {
+        if (d193a_slots[i].used && d193a_slots[i].chrnum == n) return &d193a_slots[i];
+        if (free < 0 && !d193a_slots[i].used) free = i;
+    }
+    if (free < 0) return NULL;
+    d193a_slots[free].used = 1;
+    d193a_slots[free].chrnum = n;
+    d193a_slots[free].accdist = 0.0f;
+    d193a_slots[free].t0 = 0;
+    d193a_slots[free].ticks = d193a_slots[free].moved = d193a_slots[free].frozen = 0;
+    return &d193a_slots[free];
+}
+static s32 d193aAnimIndex(void *anim) {
+    extern s32 animation_table_ptrs1[];
+    s32 i;
+    if (anim == NULL) return -1;
+    for (i = 0; animation_table_ptrs1[i] != 0; i++) {
+        if (PORT_N64PTR(void, animation_table_ptrs1[i]) == anim) return i;
+    }
+    return -1;
+}
+static void d193aSample(ChrRecord *chr, Model *model) {
+    if (d193a_mode < 0) {
+        d193a_mode = getenv("GE_D193A") != NULL;
+        const char *o = getenv("GE_D193A_CHR");
+        d193a_only = o ? atoi(o) : -1;
+    }
+    if (!d193a_mode || model == NULL || chr->prop == NULL) return;
+    if (d193a_only >= 0 && chr->chrnum != d193a_only) return;
+    struct D193aSlot *s = d193aSlot(chr->chrnum);
+    if (!s) return;
+    s->ticks++;
+    f32 x = chr->prop->pos.x, y = chr->prop->pos.y, z = chr->prop->pos.z;
+    OSTime now = osGetTime();
+    if (s->t0 == 0) { s->t0 = now; s->px = x; s->py = y; s->pz = z; s->accdist = 0.0f; return; }
+    f32 dx = x - s->px, dy = y - s->py, dz = z - s->pz;
+    s->accdist += sqrtf(dx*dx + dy*dy + dz*dz);
+    s->px = x; s->py = y; s->pz = z;
+    if (now - s->t0 >= 1000000) {
+        f32 secs = (f32)(now - s->t0) / 1e6f;
+        fprintf(stderr,
+            "[D193A] chr=%d act=%d speed=%.1fu/s gtd=%.2f | tier=%d gspd=%.2f | typ=%d tick=%u move=%u frz=%u hid=%d | scale=%.4f xlscale=%.4f "
+            "animrate=%.4f playspeed=%.4f mspeed=%.4f endframe=%.1f anim=%p aidx=%d\n",
+            chr->chrnum, (int)chr->actiontype, s->accdist / secs, g_GlobalTimerDelta,
+            (chr->actiontype == ACT_GOPOS) ? (int)chr->act_gopos.unk59 : -1,
+            (chr->actiontype == ACT_GOPOS) ? (double)chr->act_gopos.speed : -1.0,
+            (int)chr->prop->type, s->ticks, s->moved, s->frozen,
+            (int)((chr->chrflags & CHRFLAG_HIDDEN) != 0),
+            model->scale, model->anim_translation_scale, model->animrate,
+            model->playspeed, model->speed, model->endframe, (void *)model->anim,
+            (int)d193aAnimIndex((void *)model->anim));
+        s->t0 = now; s->accdist = 0.0f;
+        s->ticks = s->moved = s->frozen = 0;
+    }
+}
+
+/* GE_D193A companion: called from chrUpdateAnim -- the ONLY path that
+ * advances prop->pos from anim root motion. chrTick gates it behind
+ * posIsOnScreen() for ACT_ANIM/ACT_STAND (chr.c:2540-2565): an off-screen
+ * chr gets modelTickAnim(model, ticks, 0) instead, which skips
+ * modelSetAnimFrame2WithChrStuff entirely and so does not move at all.
+ * move << tick in the per-second line = the chr is being visibility-culled
+ * out of its own locomotion; move == tick = the gate is clean and the
+ * slowdown is a rate/magnitude problem inside the root-motion decode. */
+static void d193aMoved(ChrRecord *chr, int frozen) {
+    if (d193a_mode <= 0 || chr->prop == NULL) return;
+    if (d193a_only >= 0 && chr->chrnum != d193a_only) return;
+    struct D193aSlot *s = d193aSlot(chr->chrnum);
+    if (!s) return;
+    if (frozen) s->frozen++; else s->moved++;
+}
+#endif
 
 #ifdef VERSION_EU
 #define GROUND_SMOOTH_FACTOR 0.118799984f /* 0x3DF34D68 (PAL-scaled 0.1) */
@@ -146,7 +254,11 @@ u32 num_bodies = 0;
 u32 num_male_heads = 0;
 u32 num_female_heads = 0;
 
+#ifdef PORT
+s32 list_of_bodies_rom[] = {   /* see chr.h: list_of_bodies */
+#else
 s32 list_of_bodies[] = {
+#endif
     BODY_Jungle_Commando,BODY_St_Petersburg_Guard,BODY_Russian_Soldier,BODY_Russian_Infantry,
     BODY_Janus_Special_Forces,BODY_Brosnan_Tuxedo,BODY_Boris,BODY_Ourumov,
     BODY_Trevelyan_Janus,BODY_Valentin_,BODY_Xenia,BODY_Baron_Samedi,
@@ -160,7 +272,11 @@ s32 list_of_bodies[] = {
     BODY_Moonraker_Elite_1_Male,BODY_Moonraker_Elite_2_Female,-1,
 };
 
+#ifdef PORT
+s32 random_male_heads_rom[] = {   /* see chr.h: random_male_heads */
+#else
 s32 random_male_heads[] = {
+#endif
     HEAD_Male_Jim,HEAD_Male_Chris,HEAD_Male_Lee,HEAD_Male_Graeme,HEAD_Male_Steve_H,
     HEAD_Male_Neil,HEAD_Male_Robin,HEAD_Male_Des,HEAD_Male_Grant,HEAD_Male_Dave_Dr_Doak,
     HEAD_Male_Karl,HEAD_Male_Alan,HEAD_Male_Pete,HEAD_Male_Martin,HEAD_Male_Mark,
@@ -169,9 +285,18 @@ s32 random_male_heads[] = {
     -1
 };
 
+#ifdef PORT
+s32 random_female_heads_rom[] = {   /* see chr.h: random_female_heads */
+#else
 s32 random_female_heads[] = {
+#endif
     HEAD_Female_Sally,HEAD_Female_Marion_Rosika,HEAD_Female_Mandy,HEAD_Female_Vivien, -1
 };
+#ifdef PORT
+s32 *list_of_bodies = list_of_bodies_rom;
+s32 *random_male_heads = random_male_heads_rom;
+s32 *random_female_heads = random_female_heads_rom;
+#endif
 
 u32 current_random_body = 0;
 u32 current_random_male_head = 0;
@@ -795,6 +920,25 @@ struct anim_group_info *ptr_doubles_firing_animation_groups[] = {
     &ptr_doubles_firing_animation_group1
 };
 
+#ifdef PORT
+/* D445 (ABI/layout, porting-notes §D5 linker adjacency): on the N64,
+ * crouched_rifle_firing_animation_group1 has NO terminator and the linker
+ * places crouched_rifle_firing_animation_groupA right after it, so the one
+ * resolver pass over group1 (initResolveAnimGroupTable, via
+ * ptr_crouched_rifle_firing_animation_groups) walks into groupA and turns its
+ * anim offset into a pointer too; the table len is 2. GCC does not keep the
+ * two arrays adjacent (x86-64: groupA BELOW group1), so groupA[0] kept the raw
+ * offset 0xB84 (PTR_ANIM_fire_kneel_left_leg) and playerTick handed it to
+ * modelSetAnimation as a ModelAnimation* (SIGSEGV, crouched rifle fire), and
+ * crouching rifle guards saw len 1 instead of 2. One array restores the N64
+ * layout; groupA is its second entry (chr.h). Same data, same order. */
+struct weapon_firing_animation_table crouched_rifle_firing_animation_group1[] = {
+    { PTR_ANIM_fire_kneel_right_leg, 27.0, 0, 0, 0, -1.0, 35.0, 75.0, -1.0, -1.0, 31.0, 75.0, 0.87266463, -0.69813174, 0.90757126, -0.69813174, 1.5, 1.5 },
+    /* = crouched_rifle_firing_animation_groupA[0] */
+    { PTR_ANIM_fire_kneel_left_leg, 24.0, 0, 0, 0, -1.0, 46.0, 98.0, -1.0, -1.0, 41.0, 98.0, 0.87266463, -0.52359879, 1.134464, -0.69813174, 1.6, 1.6 },
+    {0, 0.0, 0, 0, 0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
+};
+#else
 struct weapon_firing_animation_table crouched_rifle_firing_animation_group1[] = {
     { PTR_ANIM_fire_kneel_right_leg, 27.0, 0, 0, 0, -1.0, 35.0, 75.0, -1.0, -1.0, 31.0, 75.0, 0.87266463, -0.69813174, 0.90757126, -0.69813174, 1.5, 1.5 },
 };
@@ -803,6 +947,7 @@ struct weapon_firing_animation_table crouched_rifle_firing_animation_groupA[] = 
     { PTR_ANIM_fire_kneel_left_leg, 24.0, 0, 0, 0, -1.0, 46.0, 98.0, -1.0, -1.0, 41.0, 98.0, 0.87266463, -0.52359879, 1.134464, -0.69813174, 1.6, 1.6 },
     {0, 0.0, 0, 0, 0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
 };
+#endif
 
 struct anim_group_info ptr_crouched_rifle_firing_animation_group1 = { &crouched_rifle_firing_animation_group1, -1 };
 
@@ -2314,6 +2459,10 @@ void chrUpdateAnim(ChrRecord *chr, s32 tickamount)
     model = chr->model;
     prop = chr->prop;
 
+#ifdef PORT
+    d193aMoved(chr, (chr->hidden & CHRHIDDEN_FREEZE) != 0);
+#endif
+
     if (!(chr->hidden & CHRHIDDEN_FREEZE))
     {
         getsuboffset(model, &chr->prevpos);
@@ -2352,6 +2501,9 @@ s32 chrTick(PropRecord *prop)
     ChrRecord *chr;
     Model *model;
     s32 headSwitchVisible;
+#ifdef PORT
+    s32 gpVisible = 0; /* D466: headSwitchVisible at the authored draw distance */
+#endif
     s32 headVisible;
     s32 tickamount;
 
@@ -2360,16 +2512,39 @@ s32 chrTick(PropRecord *prop)
     model = chr->model;
     headVisible = 1;
     tickamount = g_ClockTimer;
+#ifdef GE_ONLINE
+    /* D1072 H4: chrTick runs once per viewport pass; at 2P a chr's animation
+     * would advance twice per frame. Advance it on the shuffled-position-0
+     * pass only (the 007 Plus tickamount = 0 shape); the matrix and render
+     * prep still run every pass. Player bodies are exempt. */
+    if (netCoopActive() && prop->type != PROP_TYPE_VIEWER)
+    {
+        netCoopProbeChrTick();
+
+        if (!netCoopAnimPass())
+        {
+            tickamount = 0;
+        }
+        else if (tickamount > 0)
+        {
+            netCoopProbeAnim();
+        }
+    }
+#endif
+
+#ifdef PORT
+    d193aSample(chr, model);
+#endif
 
     if ((!(chr->chrflags & CHRFLAG_HIDDEN)) || (chr->chrflags & CHRFLAG_00040000))
     {
         if (D_8002C904)
         {
-            if (((ModelAnimation *)animation_table_ptrs1[g_AnimationTablePointerCountRelated]) != ((ModelAnimation *)1))
+            if (PORT_N64PTR(ModelAnimation, animation_table_ptrs1[g_AnimationTablePointerCountRelated]) != PORT_N64PTR(ModelAnimation, 1))
             {
-                if (objecthandlerGetModelAnim(model) != ((ModelAnimation *)N64_TO_HOST(animation_table_ptrs1[g_AnimationTablePointerCountRelated])))
+                if (objecthandlerGetModelAnim(model) != PORT_N64PTR(ModelAnimation, animation_table_ptrs1[g_AnimationTablePointerCountRelated]))
                 {
-                    modelSetAnimation(model, (ModelAnimation *)N64_TO_HOST(animation_table_ptrs1[g_AnimationTablePointerCountRelated]), 0, 0.0f, 0.5f, 0.0f);
+                    modelSetAnimation(model, PORT_N64PTR(ModelAnimation, animation_table_ptrs1[g_AnimationTablePointerCountRelated]), 0, 0.0f, 0.5f, 0.0f);
                 }
             }
         }
@@ -2422,12 +2597,18 @@ s32 chrTick(PropRecord *prop)
     if (chr->chrflags & CHRFLAG_HIDDEN)
     {
         headSwitchVisible = 0;
+#ifdef PORT
+        gpVisible = 0;
+#endif
     }
     else
     {
         if (((prop->type == PROP_TYPE_VIEWER) && (g_playerPointers[getPlayerPointerIndex(prop)]->cameramode == 1)) || (chr->chrflags & CHRFLAG_CULL_USING_HITBOX))
         {
             headSwitchVisible = 1;
+#ifdef PORT
+            gpVisible = 1;
+#endif
 
             if (((chr->actiontype == ACT_ANIM) && (chr->act_anim.unk02c == 0)) && (chr->act_anim.noTranslate != 0))
             {
@@ -2446,6 +2627,9 @@ s32 chrTick(PropRecord *prop)
             if (((chr->actiontype == ACT_PATROL) && (chr->act_patrol.waydata.mode == WAYMODE_MAGIC)) || ((chr->actiontype == ACT_GOPOS) && (chr->act_gopos.waydata.mode == WAYMODE_MAGIC)))
             {
                 headSwitchVisible = posIsOnScreen(prop, &prop->pos, getinstsize(model), 1);
+#ifdef PORT
+                gpVisible = portD466LastPosVerdict(); /* D466 */
+#endif
 
                 if (headSwitchVisible)
                 {
@@ -2464,6 +2648,9 @@ s32 chrTick(PropRecord *prop)
             {
                 chrUpdateAnim(chr, tickamount);
                 headSwitchVisible = posIsOnScreen(prop, &prop->pos, getinstsize(model), 1);
+#ifdef PORT
+                gpVisible = portD466LastPosVerdict(); /* D466 */
+#endif
 
                 if (headSwitchVisible)
                 {
@@ -2481,6 +2668,9 @@ s32 chrTick(PropRecord *prop)
         else if ((chr->actiontype == ACT_ANIM) && (chr->act_anim.unk02c == 0))
         {
             headSwitchVisible = posIsOnScreen(prop, &prop->pos, getinstsize(model), 1);
+#ifdef PORT
+            gpVisible = portD466LastPosVerdict(); /* D466 */
+#endif
 
             if (headSwitchVisible && (chr->act_anim.noTranslate == 0))
             {
@@ -2494,6 +2684,9 @@ s32 chrTick(PropRecord *prop)
         else if (chr->actiontype == ACT_STAND)
         {
             headSwitchVisible = posIsOnScreen(prop, &prop->pos, getinstsize(model), 1);
+#ifdef PORT
+            gpVisible = portD466LastPosVerdict(); /* D466 */
+#endif
 
             if (headSwitchVisible || (chr->chrflags & CHRFLAG_INIT))
             {
@@ -2516,6 +2709,9 @@ s32 chrTick(PropRecord *prop)
             }
 
             headSwitchVisible = posIsOnScreen(prop, &prop->pos, getinstsize(model), 1);
+#ifdef PORT
+            gpVisible = portD466LastPosVerdict(); /* D466 */
+#endif
         }
     }
 
@@ -2538,7 +2734,18 @@ after_position_update:
         if (get_debug_chrnum_flag()) {}
 
         prop->flags |= PROPFLAG_ONSCREEN;
+#ifdef PORT
+        /* D466 (#125): ONSCREEN stays the (extended) render gate; the
+         * gameplay-only "has been seen" flag and the gameplay on-screen bit
+         * follow the authored-draw-distance verdict. Identity at mult 1. */
+        portPropSetGameplayOnScreen(prop, gpVisible);
+        if (gpVisible)
+        {
+            chr->chrflags |= CHRFLAG_HAS_BEEN_ON_SCREEN;
+        }
+#else
         chr->chrflags |= CHRFLAG_HAS_BEEN_ON_SCREEN;
+#endif
 
 #ifdef BUGFIX_R1
     if (cheatIsActive(12))
@@ -2604,6 +2811,9 @@ after_position_update:
             hatmodel = hatobj->model;
 
             chr->handle_positiondata_hat->flags |= PROPFLAG_ONSCREEN;
+#ifdef PORT
+            portPropSetGameplayOnScreen(chr->handle_positiondata_hat, gpVisible); /* D466 */
+#endif
 
             renderdata.basemtx = modelFindNodeMtx(model, hatmodel->attachedto_objinst, 0);
             renderdata.mtxlist = dynAllocate(hatmodel->obj->numMatrices * (sizeof(Mtxf)));
@@ -3267,10 +3477,15 @@ after_opcode:
     }
 
 #ifdef PORT
-    /* PC port (D43/D45): CollisionRelatedNode is a raw vma (u32), not a pointer. */
-    relatednode = (ModelNode *)(uintptr_t)((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode;
+    /* PC port (D43/D45): CollisionRelatedNode is a raw vma (u32), not a pointer.
+     * MACOS-BLOODSTAIN: that vma is an N64 address (the port stores window pointers as
+     * 32-bit values, and PORT_ADDR_BASE is 4 GiB-aligned, so the low 32 bits
+     * ARE the N64 address), so it must be re-based like every other
+     * address-carrying field -- a bare cast leaves it as 0x7070_xxxx and the
+     * &relatednode->Data deref below faults. Test the re-based pointer. */
+    relatednode = PORT_N64PTR(ModelNode, ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode);
 
-    if (((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode != 0)
+    if (relatednode != NULL)
 #else
     relatednode = (ModelNode *) ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode;
 
@@ -3284,7 +3499,7 @@ after_opcode:
 
     if (((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices == ((ModelRoData_DisplayList_CollisionRecord *) node)->Vertices)
     {
-        newvertices = (Vertex *) vtxstore_allocate(((ModelRoData_DisplayList_CollisionRecord *) node)->numVertices, 0xcccc, 0, 0);
+        newvertices = PORT_N64PTR(Vertex, vtxstore_allocate(((ModelRoData_DisplayList_CollisionRecord *) node)->numVertices, 0xcccc, 0, 0));
 
         if (newvertices != NULL)
         {
@@ -3301,7 +3516,7 @@ after_opcode:
 
     if ((relatedrwdata != NULL) && (relatedrwdata->Vertices == relatedrodata->Vertices))
     {
-        newvertices = (Vertex *) vtxstore_allocate(relatedrodata->numVertices, 0xcccc, 0, 0);
+        newvertices = PORT_N64PTR(Vertex, vtxstore_allocate(relatedrodata->numVertices, 0xcccc, 0, 0));
 
         if (newvertices != NULL)
         {
@@ -3585,10 +3800,24 @@ void chrHandleBulletHit(struct ShotData *shot, struct BulletHit *bhit)
                         ((WeaponObjRecord *)weaponobj)->weaponnum == ITEM_PROXIMITYMINE
                     )
                     {
+#ifdef GE_ONLINE
+                        /* D1077 H8: the co-op client does not detonate held
+                         * explosives; the snapshot carries the outcome. The
+                         * bullet-impact sound in the else branch below is
+                         * cosmetic and stays. */
+                        if (!netCoopClientNoChrDamage())
+                        {
+                            propobjSetDropped(prop, 1);
+                            chr->hidden |= 1;
+
+                            objApplyDamage(prop->obj, gunItemGetDestructionAmount(shot->weapon), &hitpos, shot->weapon, get_cur_playernum());
+                        }
+#else
                         propobjSetDropped(prop, 1);
                         chr->hidden |= 1;
 
                         objApplyDamage(prop->obj, gunItemGetDestructionAmount(shot->weapon), &hitpos, shot->weapon, get_cur_playernum());
+#endif
                     // Create a bullet hole on the character's held weapon.
                     } else {
                         if (bhit->hit.texturenum < 0) {
@@ -3732,10 +3961,33 @@ void chrCheckGuardsHeardSound(f32 noise)
     {
         if (g_ChrSlots[i].model != NULL)
         {
+#ifdef GE_ONLINE
+            /* D1061 (D1054 piece 3): the hearing test measures the 
+             * distance to the NOISER -- the render pass's player 
+             * (g_CurrentPlayer; the shooter at the bondview2.c call 
+             * site) -- not the guard's owned target (chrGetDistanceTo
+             * Bond is owned-target now). A guard that hears the 
+             * noiser re-owns it. */
+            {
+                PropRecord *src = getCurrentPlayerProp();
+                PropRecord *gp  = g_ChrSlots[i].prop;
+                f32 dx = src->pos.x - gp->pos.x;
+                f32 dy = src->pos.y - gp->pos.y;
+                f32 dz = src->pos.z - gp->pos.z;
+                f32 d  = sqrtf(dx * dx + dy * dy + dz * dz);
+
+                if (d < g_ChrSlots[i].hearingscale * (noise * 100.0f))
+                {
+                    chrlvAlertGuardToPlayerPosition(&g_ChrSlots[i]);
+                    coopAiStimulusKind(&g_ChrSlots[i], get_cur_playernum(), COOPAI_HEARD);   /* D1081 */
+                }
+            }
+#else
             if (chrGetDistanceToBond(&g_ChrSlots[i]) < g_ChrSlots[i].hearingscale * (noise * 100.0f))
             {
                 chrlvAlertGuardToPlayerPosition(&g_ChrSlots[i]);
             }
+#endif
         }
     }
 }

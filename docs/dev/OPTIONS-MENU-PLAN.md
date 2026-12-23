@@ -1,7 +1,12 @@
-# In-game PC options menu, design and resume point
+# In-game PC options menu — design + resume point
 
 Status: **config-system foundation landed (M-35); menu surface not built.**
-Pattern follows `docs/dev/AUDIO-PLAN.md`, a plan doc that a later session
+(Updated 2026-09-27: the menu surface *has* since been built and iterated
+as D346 -> D356; the current layout and per-section reset live in
+`docs/dev/D356-SETTINGS-REGROUP-PLAN.md` + `docs/dev/WATCH-SETTINGS-PLAN.md`
+and `docs/dev/findings.md` D346–D356. This doc remains the historical
+M3-scope record.)
+Pattern follows `docs/dev/AUDIO-PLAN.md` — a plan doc that a later session
 executes.
 
 Findings context: D180 (input), D181 (first route-(b) hook). Config API:
@@ -9,7 +14,7 @@ Findings context: D180 (input), D181 (first route-(b) hook). Config API:
 
 ---
 
-## 1. What PD does, and why it does not port directly
+## 1. What PD does, and why it doesn't port directly
 
 PD's `pd_port/port/src/optionsmenu.c` (~2000 lines) hooks port-side handlers
 into **PD's own decomp menu tables** (`menudata`/`menuitem` arrays with
@@ -18,7 +23,7 @@ data-driven list menu.
 
 GE is different. GE's settings UI is the **in-game watch** (`src/game/options.c`):
 `draw_watch_game_options_page` / `draw_watch_control_options_page` +
-`watch_screenN_navigation`, hand-drawn pages with bespoke nav functions,
+`watch_screenN_navigation` — hand-drawn pages with bespoke nav functions,
 not a table. The front-end menus (`front.c`, `initmenus.c`, `mpmenu.c`) are
 also bespoke draw/nav pairs, not a reusable list widget.
 
@@ -36,14 +41,14 @@ in the port layer. Reasons:
 - **Zero `src/` menu-code edits.** No new bespoke nav function to get wrong
   (the watch-nav code is exactly the D118d / over-scroll family).
 - Works in-level *and* in the front end (it's above the game).
-- The values it edits are already port-owned `config.c` variables, the
+- The values it edits are already port-owned `config.c` variables — the
   overlay is just a view over the registered option list.
 - Precedent: the port already draws port-owned UI (FPS in the window title,
   F12 screenshot). This is the render-side equivalent.
 
 Cost: an immediate-mode widget layer (label, slider, toggle, dropdown) in
-fast3d 2D. ~300-500 lines. The `config.c` registry already gives us
-key/min/max/value + a type tag (after M-35), enough to auto-generate rows.
+fast3d 2D. ~300–500 lines. The `config.c` registry already gives us
+key/min/max/value + a type tag (after M-35) — enough to auto-generate rows.
 
 ### Sketch
 
@@ -56,7 +61,7 @@ port/src/optionsoverlay.c
 ```
 
 Registry additions needed in `config.c`:
-- `configForEachOption(cb)`, iterate {key, type, ptr, min, max}.
+- `configForEachOption(cb)` — iterate {key, type, ptr, min, max}.
 - optional per-option metadata: display label, step, enum-value names,
   "apply live" vs "needs restart". Add a `configRegisterIntEx(...)` variant
   or a side table keyed by dotted key.
@@ -71,19 +76,25 @@ or are flagged "restart".
 | Row | Key | Type | Notes |
 |---|---|---|---|
 | VSync | `Video.VSync` | toggle | live (`SDL_GL_SetSwapInterval`) |
-| Frame cap | `Video.FpsCap` | int slider 0-360 | live |
-| MSAA | `Video.MSAA` | dropdown 1/2/4/8 | needs FBO rebuild, flag "restart" for v1 |
+| Frame cap | `Video.FpsCap` | int slider 0–360 | live |
+| MSAA | `Video.MSAA` | dropdown 1/2/4/8 | needs FBO rebuild — flag "restart" for v1 |
 | Texture filter | `Video.TextureFilter` | dropdown nearest/bilinear/3-point | live-ish |
-| Mouse aim speed | `Input.MouseAimSpeed` | slider 1-100 | live |
-| Mouse turn speed | `Input.MouseTurnSpeed` | slider 1-100 | live |
+| Mouse aim speed | `Input.MouseAimSpeed` | slider 1–100 | live |
+| Mouse turn speed | `Input.MouseTurnSpeed` | slider 1–100 | live |
 | Mouse invert Y | `Input.MouseInvertY` | toggle | live |
 | Capture mode | `Input.MouseCaptureMode` | toggle | live |
-| Screen shake | `Game.ScreenShakeIntensity` | slider 0-3 (×) | live (D181) |
-| Screenshot key | -- | (F12, documented; rebind = later) | -- |
+| Screen shake | `Game.ScreenShakeIntensity` | slider 0–3 (×) | live (D181) |
+| Screenshot key | — | (F12, documented; rebind = later) | — |
 
 `configSave()` on overlay close.
 
 ## 4. Alternative if an in-fiction surface is required later
+
+> **2026-09-27: route B chosen (v0.4.0 intake).** The entry point is on the
+> file select screen, not a main options menu (GE's front end has none). M1
+> landed as D343: an "Options" label that opens the F10 overlay, via one
+> Rule-2 `#ifdef PORT` draw hook. M2 (a GE-styled screen that reuses the
+> overlay's rows) follows.
 
 Route (B): a new front-end screen `constructor_menuXX_pcoptions` +
 `menuXX_pcoptions_navigation` in `front.c` under `#ifdef PORT`, reached from

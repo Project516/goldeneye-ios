@@ -19,6 +19,8 @@
  *====================================================================*/
 
 #include "synthInternals.h"
+#if defined(PLATFORM_64BIT)
+#endif
 #include <os_internal.h>
 #include <ultraerror.h>
 

@@ -1,10 +1,10 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <ultra64.h>
 #include <bondaicommands.h>
 #include <bondgame.h>
 #include <bondconstants.h>
+#ifdef PORT
+#include "drawdistgameplay.h"
+#endif
 #include "chraction.h"
 #include <limits.h>
 #include <math.h>
@@ -34,6 +34,12 @@
 #include "propobj.h"
 #include "stan.h"
 
+#ifdef GE_ONLINE
+#include <net/coopai.h>   /* D1061 (D1054 piece 3): the AI target sidecar */
+#include <net/coopmode.h>  /* D1072 H4: the co-op sim-owner predicate */
+#include <net/netchr.h>   /* D1077 H8: co-op client guard-damage fence */
+#endif
+
 /* D119: many sites below pun weapons_held[]->chr (really a WeaponObjRecord*)
  * as ChrRecord* and read .act_<x>.attack_item, which on N64 aliases
  * WeaponObjRecord.weaponnum (act union @0x2C + 84 == 0x80). PC pointer
@@ -46,6 +52,16 @@
     ((s32)((WeaponObjRecord *)(void *)(punchr))->weaponnum)
 #else
 #define PUN_ATTACK_ITEM(punchr, field) ((s32)(punchr)->field.attack_item)
+#endif
+
+/* MACOS-ADDR-WINDOW/M2: `(s32)&ANIM_DATA_x + (s32)&ptr_animation_table->data` is an N64
+ * address, and animation_table_ptrs1[] slots hold N64 addresses; re-base where
+ * such a value becomes a pointer. Identity at PORT_ADDR_BASE == 0. */
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
 #endif
 
 point2d D_800309F0 = {0, 0};
@@ -510,7 +526,11 @@ void chrlvKneelingAnimationRelated(ChrRecord *self)
 
         if ((s32)objecthandlerGetModelAnim(self->model) == (s32)&ANIM_DATA_fire_kneel_forward_one_handed_weapon_slow + (s32)&ptr_animation_table->data)
         {
-            modelSetAnimation(self->model, ANIMREC(&ANIM_DATA_fire_kneel_forward_one_handed_weapon_slow), (s32) self->model->gunhand, 109.0f, chrlvGetGuard007SpeedRating(self, 0.5f, 0.8f), 16.0f);
+#ifdef PORT
+            modelSetAnimation(self->model, (struct ModelAnimation*)((s32)&ANIM_DATA_fire_kneel_forward_one_handed_weapon_slow + (uintptr_t)&ptr_animation_table->data), (s32) self->model->gunhand, 109.0f, chrlvGetGuard007SpeedRating(self, 0.5f, 0.8f), 16.0f);
+#else
+            modelSetAnimation(self->model, (struct ModelAnimation*)((s32)&ANIM_DATA_fire_kneel_forward_one_handed_weapon_slow + (s32)&ptr_animation_table->data), (s32) self->model->gunhand, 109.0f, chrlvGetGuard007SpeedRating(self, 0.5f, 0.8f), 16.0f);
+#endif
             modelSetAnimEndFrame(self->model, 140.0f);
         }
         else
@@ -603,7 +623,12 @@ void chrlvPerformAnimationForActor(ChrRecord *self, s32 animID, s32 startframe, 
     }
 
     chrStopFiring(self);
-    modelSetAnimation(self->model, (void *)N64_TO_HOST(animation_table_ptrs1[animID]), (bitfield & ANIM_MIRROR) != 0, startframef, phi_f0, (f32)interpol_time60);
+
+#ifdef PORT
+    modelSetAnimation(self->model, PORT_N64PTR(void, animation_table_ptrs1[animID]), (bitfield & ANIM_MIRROR) != 0, startframef, phi_f0, (f32)interpol_time60);
+#else
+    modelSetAnimation(self->model, (void *)animation_table_ptrs1[animID], (bitfield & ANIM_MIRROR) != 0, startframef, phi_f0, (f32)interpol_time60);
+#endif
 
     if (endframe >= 0)
     {
@@ -2181,6 +2206,32 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
 
                     tr = (randomGetNext() % (u32)g_HitReactionTable[animation_something_index].deathAnimCount);
                     struck_anib = &g_HitReactionTable[animation_something_index].deathAnims[tr];
+#if defined(PORT)
+                    /* D1206: Game.NoKnockback also avoids the thrown death
+                     * animations. D629 removed only the slide after the death
+                     * (extraspeed), which the anims flagged `knockback` get;
+                     * those anims still threw the body back (maintainer:
+                     * "knockback dont work"). Same random pick, then the first
+                     * unflagged anim of the same hit location instead; a list
+                     * with none keeps the original. The death_neck end-frame
+                     * draw below follows the anim, so ON can shift the RNG
+                     * stream (as NoHitstun does). Default 0 = original. */
+                    {
+                        extern s32 portNoKnockback;
+                        if (portNoKnockback && struck_anib->knockback != 0)
+                        {
+                            s32 q;
+                            for (q = 0; q < g_HitReactionTable[animation_something_index].deathAnimCount; q++)
+                            {
+                                if (g_HitReactionTable[animation_something_index].deathAnims[q].knockback == 0)
+                                {
+                                    struck_anib = &g_HitReactionTable[animation_something_index].deathAnims[q];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+#endif
                     chrStopFiring(self);
 
                     self->actiontype = ACT_DIE;
@@ -2208,7 +2259,17 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
                         impact_force = 6.0f;
                     }
 
+#if defined(PORT)
+                    /* D629: Game.NoKnockback -- skip only the extraspeed seed.
+                     * timeextra was zeroed above (act_die.timeextra = 0.0f), so
+                     * the death plays with no launch. Default 0 takes the
+                     * original branch; nothing else in this path changes and no
+                     * RNG draw is added or removed. */
+                    extern s32 portNoKnockback;
+                    if ((struck_anib->knockback != 0) && (impact_force > 0.0f) && !portNoKnockback)
+#else
                     if ((struck_anib->knockback != 0) && (impact_force > 0.0f))
+#endif
                     {
                         self->act_die.elapseextra = 0.0f;
                         self->act_die.timeextra = ((impact_force * 90.0f) / 6.0f);
@@ -2229,6 +2290,21 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
         }
         else
         {
+#if defined(PORT)
+            /* D629: Game.NoHitstun -- skip the whole non-lethal reaction (the
+             * butt-hit special and the table flinch below), so a wounded chr
+             * keeps doing what it was doing. Damage was applied before this
+             * point, so hits still count and chrs still die. `flag9c = 0` at
+             * the end of this block is kept either way, which is what vanilla
+             * leaves set on every non-lethal path, so the weapon-drop test
+             * below behaves exactly as it does now. Default 0 = original.
+             * ON skips randomGetNext() draws: the RNG stream shifts, so an ON
+             * run is not frame-comparable with a flag-0 recording. */
+            extern s32 portNoHitstun;
+            if (portNoHitstun) {
+                /* nothing: no flinch */
+            } else
+#endif
             if ((req_animation_id == 7) && (arg2 > 2.3561945f) && (arg2 < 3.926991f) && ((u32) (randomGetNext() % (u32)5) < 2U))
             {
                 u32 sp54 = randomGetNext() % (u32)5;
@@ -2278,7 +2354,15 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
                 another_flag = 1;
             }
 
+#if defined(PORT)
+            /* D1205: Game.NoHitstun also skips the ordinary flinch. D629 gated
+             * only the special above; skipping it left another_flag 0, so this
+             * table flinch still played on every hit (maintainer: "no flinch
+             * broken"). Default 0 = original. */
+            if (another_flag == 0 && !portNoHitstun)
+#else
             if (another_flag == 0)
+#endif
             {
                 if ((g_HitReactionTable[animation_something_index].flinchAnims != NULL) && (g_HitReactionTable[animation_something_index].flinchAnimCount > 0))
                 {
@@ -2503,6 +2587,14 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
     PropRecord *myprop = self->prop; //sp60
     s32 padd;
 
+#ifdef GE_ONLINE
+    /* D1061 (D1054 piece 3): being shot at is a real stimulus: the
+     * shooter (g_CurrentPlayer at the call site) re-owns the guard's
+     * target. AI-on-AI shots (isPlayer false) do not. */
+    if (isPlayer)
+        coopAiStimulusKind(self, get_cur_playernum(), COOPAI_SHOT);   /* D1081 */
+#endif
+
     // Handle hat shots.
     if (hitpart == HIT_HAT && self->handle_positiondata_hat)
     {
@@ -2514,8 +2606,19 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
         }
         else if (hattype != HATTYPE_HELMATE) //normal hats - knock off
         {
+#ifdef GE_ONLINE
+            /* D1077 H8: the co-op client does not knock hats off; the
+             * snapshot carries the hat state. The helmet ricochet sound
+             * below is cosmetic and stays. */
+            if (!netCoopClientNoChrDamage())
+            {
+                propobjSetDropped(self->handle_positiondata_hat, 4); //propobjSetDropped
+                self->hidden |= CHRHIDDEN_DROP_HELD_ITEMS;           //drop hat
+            }
+#else
             propobjSetDropped(self->handle_positiondata_hat, 4); //propobjSetDropped
             self->hidden |= CHRHIDDEN_DROP_HELD_ITEMS;           //drop hat
+#endif
         }
         else //steel helmate - ricochet
         {
@@ -2562,8 +2665,18 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
         }
     }
 
+#ifdef GE_ONLINE
+    /* D1077 H8: the co-op client does not increment hit counters or set
+     * WAS_HIT; the snapshot carries those. */
+    if (!netCoopClientNoChrDamage())
+    {
+        self->numarghs++;
+        self->chrflags |= CHRFLAG_WAS_HIT;
+    }
+#else
     self->numarghs++;
     self->chrflags |= CHRFLAG_WAS_HIT;
+#endif
 
     // If the chr is invincible, make them flinch then we're done
     if (self->chrflags & CHRFLAG_INVINCIBLE)
@@ -2575,6 +2688,21 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
     // If chr is dying or already dead then we're done
     if ((self->actiontype != ACT_DIE) && (self->actiontype != ACT_DEAD))
     {
+#ifdef GE_ONLINE
+        /* D1077 H8: the co-op client runs no guard damage, knockback, hit
+         * reaction or death; the snapshot carries the outcome. The yelp
+         * (play_sound_for_shot_actor) is cosmetic and is called here under
+         * the same retail condition: we are past the actiontype guard AND
+         * hitpart != HIT_HAT (evaluated after the hat reclassification
+         * above). */
+        if (netCoopClientNoChrDamage())
+        {
+            if (hitpart != HIT_HAT)
+                play_sound_for_shot_actor(self);
+        }
+        else
+        {
+#endif
         vec3d vec;
         f32   angle;
         f32   damageToCause;
@@ -2651,6 +2779,11 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
         if (self->prop->type == PROP_TYPE_VIEWER)
         {
             playerNum = get_cur_playernum();
+#ifdef GE_ONLINE
+            /* D1082 RULE-2 (standing grant): co-op friendly fire off by default. */
+            if (netCoopFriendlyFireBlocked(playerNum, getPlayerPointerIndex(self->prop), damageToCause * 0.125f))
+                return FALSE;
+#endif
             set_cur_player(getPlayerPointerIndex(self->prop));
             record_damage_kills(damageToCause * 0.125f, vector->x, vector->z, playerNum, 1);
             set_cur_player(playerNum);
@@ -2701,6 +2834,9 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
                 triggered_on_shot_hit(self, vector, angle, hitpart, weaponid);
             }
         }
+#ifdef GE_ONLINE
+        }
+#endif
     }
 
     return TRUE;
@@ -2732,6 +2868,13 @@ s32 chrlvExplosionDamage(ChrRecord *self, coord3d *arg1, f32 damage, s32 arg3)
     {
         return 0;
     }
+#ifdef GE_ONLINE
+    /* D1077 H8: the co-op client applies no guard damage from explosions;
+     * the snapshot carries the outcome. Return 0, matching the early
+     * return above. */
+    if (netCoopClientNoChrDamage())
+        return 0;
+#endif
 
     self->chrflags |= CHRFLAG_WAS_HIT;
     if (self->chrflags & CHRFLAG_INVINCIBLE)
@@ -2800,7 +2943,11 @@ s32 chrlvExplosionDamage(ChrRecord *self, coord3d *arg1, f32 damage, s32 arg3)
 
         modelSetAnimation(
             self_model,
-            ANIMREC(sp38->anonymous_0),
+#ifdef PORT
+            (struct ModelAnimation *) ((s32)sp38->anonymous_0 + (uintptr_t)&ptr_animation_table->data),
+#else
+            (struct ModelAnimation *) ((s32)sp38->anonymous_0 + (s32)&ptr_animation_table->data),
+#endif
             sp38->anonymous_1,
             sp38->anonymous_3,
             sp38->anonymous_2,
@@ -2955,7 +3102,11 @@ s32 chrlvStanRoomRelated(ChrRecord *self, coord3d *arg1, StandTile *tile)
     {
         for (i=0; i<tile_something; i++)
         {
+#ifdef PORT
+            if (portRoomGameplayVisible(sp48[i]) != 0) /* D466 */
+#else
             if (getROOMID_isRendered(sp48[i]) != 0)
+#endif
             {
                 return 0;
             }
@@ -3665,7 +3816,28 @@ void get_sound_at_range(ChrRecord *self, s32 arg1, s32 arg2)
 */
 void play_hit_soundeffect_and_proper_volume( ChrRecord *self)
 {
+#ifdef PORT
+    /* D209: `act_ubytes.padding[45]` is a raw-byte alias into the action
+     * union for act_gopos.unk59 -- the SPEED tier (0 walk / 1 run / 2
+     * sprint) that get_sound_at_range() uses to pick the locomotion
+     * animation. On N64 the alias is exact: act_gopos is
+     * {coord3d targetpos@0, StandTile *target@12, waypoint *target_path@16,
+     * waypoint *waypoints[6]@20, u8 curindex@44, u8 unk59@45}. On x86-64 the
+     * three pointer members widen 4->8 B, so unk59 moves 45 -> 81 while the
+     * literal 45 now lands inside waypoints[1] (40..47) -- byte 5 of a heap
+     * pointer, which for the low-4GB arena (0x00000000_70xxxxxx) is always
+     * 0x00. arg1 therefore reads 0 forever and EVERY AI chr in the game is
+     * bound to ANIM_DATA_walking / ANIM_DATA_walking_unarmed no matter what
+     * speed the ailist commanded. Since chr travel is animation-root-motion
+     * driven, they all move at walk pace -- D193. Both callers of this
+     * function reach it with actiontype == ACT_GOPOS (chraction.c:3723 right
+     * after `actiontype = ACT_GOPOS; act_gopos.unk59 = speed;`, and :9087 in
+     * the explicit else of `actiontype == ACT_PATROL`), so the named field is
+     * exactly the byte N64 reads. ABI/layout only, no logic change (D3x). */
+    get_sound_at_range(self, self->act_gopos.unk59, c_item_entries[self->bodynum].isMale);
+#else
     get_sound_at_range(self, self->act_ubytes.padding[45], c_item_entries[self->bodynum].isMale);
+#endif
 }
 
 
@@ -3851,7 +4023,18 @@ void set_actor_on_path(ChrRecord *self, struct patrol_path *path)
     self->act_patrol.forward = 1;
     self->act_patrol.waydata.age = randomGetNext() % 0x64U;
     self->act_patrol.waydata.unk03 = 0;
+    /* D210 (A1 raw-byte-alias class, sibling of D209): `act_init.padding[0x13]`
+     * (union-relative byte 0x4c) is `act_patrol.lastvisible60` on N64. On PC
+     * `act_patrol` widened by 4 (the `path` pointer), so byte 0x4c now lands
+     * in `waydata.segdisttotal` and `lastvisible60` (@0x50) is left
+     * uninitialised -> the "hasn't seen the player recently" patrol check at
+     * chraction.c:~9347 reads garbage on the first tick after entering PATROL.
+     * Write the named field. */
+#ifdef PORT
+    self->act_patrol.lastvisible60 = -1;
+#else
     self->act_init.padding[0x13] = -1;
+#endif
     self->act_patrol.speed = 0.0f;
 
     chrlvSetNextActPatrolStepPadPos(self);
@@ -3948,10 +4131,49 @@ s32 chrlvAttackRelated7F0292A8(ChrRecord *self, coord3d *arg1, StandTile *arg2)
 
 
 
+#ifdef GE_ONLINE
+static bool chrCanSeeBondPass(ChrRecord *self);
+
+/**
+ * D1081 RULE-2 (standing grant 2026-10-21): the sight test reads "Bond" as the
+ * CURRENT player, and the host's AI runs on a single (position-0) pass, so a
+ * guard could only ever see that one player. In co-op, test every living
+ * player (making each current in turn, as D1080 does) and report whether any
+ * is seen; each seen player records its own stimulus (chrCanSeeBondPass).
+ * Co-op only; the faithful path is the unchanged body below.
+ */
+bool chrCanSeeBond(ChrRecord *self)
+{
+    s32 n = getPlayerCount();
+    s32 i;
+    s32 saved;
+    bool any = FALSE;
+
+    if (!netCoopActive() || n < 2)
+    {
+        return chrCanSeeBondPass(self);
+    }
+
+    saved = get_cur_playernum();
+    for (i = 0; i < n; i++)
+    {
+        if (g_playerPointers[i] == NULL || g_playerPointers[i]->bonddead)
+            continue;
+        set_cur_player(i);
+        if (chrCanSeeBondPass(self))
+            any = TRUE;
+    }
+    set_cur_player(saved);
+    return any;
+}
+
+static bool chrCanSeeBondPass(ChrRecord *self)
+#else
 /**
  * Address 0x7F0294BC.
 */
 bool chrCanSeeBond(ChrRecord *self)
+#endif
 {
     bool pass = FALSE;
     PropRecord *myprop;
@@ -3974,6 +4196,14 @@ bool chrCanSeeBond(ChrRecord *self)
         {
             setSeenBondTimeToNow(self);
             pass = TRUE;
+#ifdef GE_ONLINE
+            /* D1061 (D1054 piece 3): the sight test runs on the render
+             * pass's player (g_CurrentPlayer) -- that player is who the
+             * guard saw: re-own the guard's target. (The test itself
+             * keeps the pass player: in 2P the test runs once per
+             * viewport pass, so the guard perceives both players.) */
+            coopAiStimulus(self, get_cur_playernum());
+#endif
         }
 
         chrSetMoving(self, TRUE);
@@ -4073,6 +4303,11 @@ s32 chrlvCurrentPlayerCall7F0B0E24(ChrRecord *self)
         && (bond_stan == sp3C->stan))
     {
         ret = 1;
+#ifdef GE_ONLINE
+        /* D1061 (D1054 piece 3): the guard saw the pass player (LOS +
+         * same collision tile): re-own the target. */
+        coopAiStimulus(self, get_cur_playernum());
+#endif
     }
 
     bondviewUpdateGuardTankFlagsRelated(g_CurrentPlayer->prop, 1);
@@ -4201,7 +4436,13 @@ void chrlvSetTargetToPlayer(ChrRecord *self)
 {
     PropRecord *temp_v0;
 
+#ifdef GE_ONLINE
+    /* D1061 (D1054 piece 3): the guard's owned target (the last known
+     * player position is re-aimed at it every tick). */
+    temp_v0 = coopAiGetTargetProp(self);
+#else
     temp_v0 = getCurrentPlayerProp();
+#endif
     self->lastseetarget60 = g_GlobalTimer;
     self->lastknowntargetpos.f[0] = temp_v0->pos.f[0];
     self->lastknowntargetpos.f[1] = temp_v0->pos.f[1];
@@ -4279,7 +4520,11 @@ bool chrCheckTargetInSight(ChrRecord *self)
     s32         distance;
 
     myprop               = self->prop;
+#ifdef GE_ONLINE
+    bondprop             = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     bondprop             = getCurrentPlayerProp();
+#endif
     myRadDirection       = getsubroty(self->model);
     //Note: x and z get swapped
     vec.z                = bondprop->pos.x - myprop->pos.x;
@@ -4319,7 +4564,11 @@ bool chrCheckTargetInSight(ChrRecord *self)
             )
         )
         {
+#ifdef PORT
+            if (vec2rd < portFogScaledFarFogIntensitySquaredGameplay()) /* D466: authored far fog */
+#else
             if (vec2rd < fogGetScaledFarFogIntensitySquared())
+#endif
             {
                 distance = (s32)((sqrtf(vec2rd) * 30.0f) / 16000.0f);
 
@@ -4376,7 +4625,11 @@ void chrlvNormDistanceToPlayer(ChrRecord *self, GUNHAND side, vec3d *vec)
     PropRecord *player_prop;
 
     prop = self->prop;
+#ifdef GE_ONLINE
+    player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     player_prop = getCurrentPlayerProp();
+#endif
     dx = player_prop->pos.f[0] - prop->pos.f[0];
     dz = player_prop->pos.f[2] - prop->pos.f[2];
 
@@ -4524,7 +4777,11 @@ bool actor_steps_sideways(ChrRecord *self)
     if (chrIsNotDeadOrShot(self))
     {
         myprop                = self->prop;
+#ifdef GE_ONLINE
+        bondprop              = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop              = getCurrentPlayerProp();
+#endif
         myRadDirection        = getsubroty(self->model);
         myRadDirectionToBond  = atan2f(bondprop->pos.x - myprop->pos.x, bondprop->pos.z - myprop->pos.z);
         radChangeToFaceBond   = myRadDirectionToBond - myRadDirection;
@@ -4580,7 +4837,11 @@ bool actor_hops_sideways(ChrRecord *self)
     if (chrIsNotDeadOrShot(self))
     {
         myprop                = self->prop;
+#ifdef GE_ONLINE
+        bondprop              = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop              = getCurrentPlayerProp();
+#endif
         myRadDirection        = getsubroty(self->model);
         myRadDirectionToBond  = atan2f(bondprop->pos.x - myprop->pos.x, bondprop->pos.z - myprop->pos.z);
         radChangeToFaceBond   = myRadDirectionToBond - myRadDirection;
@@ -4674,7 +4935,11 @@ bool actor_walks_and_fires(ChrRecord *self)
     if (chrIsNotDeadOrShot(self))
     {
         myprop   = self->prop;
+#ifdef GE_ONLINE
+        bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop = getCurrentPlayerProp();
+#endif
 
         if (
             (chrGetEquippedWeaponPropWithCheck(self, GUNRIGHT) || chrGetEquippedWeaponPropWithCheck(self, GUNLEFT))
@@ -4710,7 +4975,11 @@ bool actor_runs_and_fires(ChrRecord *self)
     if (chrIsNotDeadOrShot(self))
     {
         myprop   = self->prop;
+#ifdef GE_ONLINE
+        bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop = getCurrentPlayerProp();
+#endif
 
         if (
             (chrGetEquippedWeaponPropWithCheck(self, GUNRIGHT) || chrGetEquippedWeaponPropWithCheck(self, GUNLEFT))
@@ -4752,7 +5021,11 @@ bool actor_rolls_fires_crouched(ChrRecord *self)
     if (chrIsNotDeadOrShot(self))
     {
         myprop   = self->prop;
+#ifdef GE_ONLINE
+        bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop = getCurrentPlayerProp();
+#endif
 
         if (chrGetEquippedWeaponPropWithCheck(self, GUNRIGHT) || chrGetEquippedWeaponPropWithCheck(self, GUNLEFT))
         {
@@ -4928,16 +5201,15 @@ bool chrGoToPad(ChrRecord *self, s32 padid, SPEED speed)
 /**
  * Address 0x7F02AD54.
 */
-#ifdef PORT
-/* D197: see the prototype in chraction.h. This is an address, not an id. */
-bool if_actor_able_set_on_path(ChrRecord *self, struct patrol_path *pathid)
-#else
 bool if_actor_able_set_on_path(ChrRecord *self, s32 pathid)
-#endif
 {
     if (pathid && chrIsNotDeadOrShot(self))
     {
-        set_actor_on_path(self, (struct patrol_path *)pathid);
+#ifdef PORT
+        set_actor_on_path(self, PORT_N64PTR(struct patrol_path, pathid));  /* D587: s32-held DRAM patrol-path slot; PORT_N64PTR rebases on macos (identity at base 0) */
+#else
+        set_actor_on_path(self, pathid);
+#endif
         return TRUE;
     }
 
@@ -5026,7 +5298,11 @@ void chrlvTickStand(ChrRecord *self)
                     modelSetAnimation(
                         self->model,
                         // awkward fix: addu instruction is backwards
-                        ANIMREC(&ANIM_DATA_walking_unarmed),
+#ifdef PORT
+                        (struct ModelAnimation *)((s32)&ANIM_DATA_walking_unarmed + (uintptr_t)&ptr_animation_table->data),
+#else
+                        (struct ModelAnimation *)((s32)&ANIM_DATA_walking_unarmed + (s32)&ptr_animation_table->data),
+#endif
                         i,
                         0.0f,
                         0.5f,
@@ -5034,14 +5310,22 @@ void chrlvTickStand(ChrRecord *self)
 
                     modelSetAnimEndFrame(
                         self->model,
-                        (((u16 *)ANIMREC(&ANIM_DATA_walking_unarmed))[2] - 1));
+#ifdef PORT
+                        (((u16*)((s32)&ANIM_DATA_walking_unarmed + (uintptr_t)&ptr_animation_table->data))[2] - 1));
+#else
+                        (((u16*)((s32)&ANIM_DATA_walking_unarmed + (s32)&ptr_animation_table->data))[2] - 1));
+#endif
                 }
                 else if ((right != NULL) || (left != NULL))
                 {
                     modelSetAnimation(
                         self->model,
                         // awkward fix: addu instruction is backwards
-                        ANIMREC(&ANIM_DATA_walking),
+#ifdef PORT
+                        (struct ModelAnimation *)((s32)&ANIM_DATA_walking + (uintptr_t)&ptr_animation_table->data),
+#else
+                        (struct ModelAnimation *)((s32)&ANIM_DATA_walking + (s32)&ptr_animation_table->data),
+#endif
                         left != NULL,
                         0.0f,
                         0.5f,
@@ -5049,7 +5333,11 @@ void chrlvTickStand(ChrRecord *self)
 
                     modelSetAnimEndFrame(
                         self->model,
-                        (((u16 *)ANIMREC(&ANIM_DATA_walking))[2] - 1));
+#ifdef PORT
+                        (((u16*)((s32)&ANIM_DATA_walking + (uintptr_t)&ptr_animation_table->data))[2] - 1));
+#else
+                        (((u16*)((s32)&ANIM_DATA_walking + (s32)&ptr_animation_table->data))[2] - 1));
+#endif
                 }
             }
             else if (self->act_stand.face_entitytype & 0x10)
@@ -5253,6 +5541,26 @@ void chrlvTickSurrender(ChrRecord *self)
 */
 void chrlvTickDead(ChrRecord *self)
 {
+#if defined(PORT)
+    /* D629: Game.BodiesStay -- never fade and never set CHRHIDDEN_REMOVE, so
+     * the body keeps its alpha where it fell. Dead chrs are already excluded
+     * from hit tests (chr.c chrCheckTarget). Script-driven removal
+     * (chrai.c) is a separate path and still runs. Default 0 = original.
+     * ON holds a chr slot and model per corpse: spawn-heavy levels can run
+     * short of slots and lose frames.
+     * D1183: the dead clock still runs (clamped at the removal time), so the
+     * door/obstruction test (propobj.c sub_GAME_7F0448A8) can tell a body the
+     * original would already have removed and let doors through it. */
+    extern s32 portBodiesStay;
+    if (portBodiesStay) {
+        if (self->act_init.padding[0] < 0) {
+            self->act_init.padding[0] = 0;
+        } else if (self->act_init.padding[0] < CHRLV_TICK_DEAD_CHECK) {
+            self->act_init.padding[0] += g_ClockTimer;
+        }
+        return;
+    }
+#endif
     if (self->act_init.padding[0] >= 0)
     {
         self->act_init.padding[0] += g_ClockTimer;
@@ -5401,13 +5709,25 @@ void chrlvTickDie(ChrRecord *self)
         {
             modelSetAnimation(
                 model,
-                ANIMREC(&ANIM_DATA_jump_backwards),
+#ifdef PORT
+                (void*)((s32)&ANIM_DATA_jump_backwards + (uintptr_t)&ptr_animation_table->data),
+#else
+                (void*)((s32)&ANIM_DATA_jump_backwards + (s32)&ptr_animation_table->data),
+#endif
                 objecthandlerGetModelGunhand(model) == 0,
                 50.0f,
                 0.3f,
-                (((u16 *)ANIMREC(&ANIM_DATA_jump_backwards))[2] - 1.0f) - 50.0f);
+#ifdef PORT
+                (((u16*)((s32)&ANIM_DATA_jump_backwards + (uintptr_t)&ptr_animation_table->data))[2] - 1.0f) - 50.0f);
+#else
+                (((u16*)((s32)&ANIM_DATA_jump_backwards + (s32)&ptr_animation_table->data))[2] - 1.0f) - 50.0f);
+#endif
 
-            modelSetAnimSpeed(model, 0.5f, (((u16 *)ANIMREC(&ANIM_DATA_jump_backwards))[2] - 1.0f) - 50.0f);
+#ifdef PORT
+            modelSetAnimSpeed(model, 0.5f, (((u16*)((s32)&ANIM_DATA_jump_backwards + (uintptr_t)&ptr_animation_table->data))[2] - 1.0f) - 50.0f);
+#else
+            modelSetAnimSpeed(model, 0.5f, (((u16*)((s32)&ANIM_DATA_jump_backwards + (s32)&ptr_animation_table->data))[2] - 1.0f) - 50.0f);
+#endif
 
             return;
         }
@@ -5761,7 +6081,11 @@ s32 chrlvSetSubroty(ChrRecord *self, s32 arg1, f32 arg2, f32 arg3, f32 arg4)
         else
         {
             PropRecord* p;
+#ifdef GE_ONLINE
+            p = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
             p = getCurrentPlayerProp();
+#endif
             dist = get_distance_actor_to_position(self, &p->pos);
         }
 
@@ -5868,7 +6192,11 @@ s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_ta
 
     if ((attack_type & TARGET_FRONT_OF_CHR) == 0)
     {
+#ifdef GE_ONLINE
+        player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         player_prop = getCurrentPlayerProp();
+#endif
         self_prop = self->prop;
         current_player_pos = &player_prop->pos;
 
@@ -6163,6 +6491,33 @@ void chrlvUpdateAimendbackShoulders(ChrRecord *self, void *arg1, s32 same, s32 s
     next_aimendback = 0.0f;
     next_lshoulder = next;
 
+#ifdef PORT
+    /* The leading anim union in weapon_firing_animation_table grows from
+     * four to eight bytes on PC. N64's float slots [12,13,16,17] are now
+     * different fields; read the intended limits/arm fractions by name. */
+    if (arg1 != NULL)
+    {
+        struct weapon_firing_animation_table *config = arg1;
+        if (config->max_up < next)
+        {
+            next_aimendback = next - config->max_up;
+            next_lshoulder = config->max_up;
+        }
+        else if (next < config->max_down)
+        {
+            next_aimendback = next - config->max_down;
+            next_lshoulder = config->max_down;
+        }
+        if (next_lshoulder > 0.0f)
+        {
+            next_rshoulder = config->free_arm_frac_up * next_lshoulder;
+        }
+        else
+        {
+            next_rshoulder = config->free_arm_frac_down * next_lshoulder;
+        }
+    }
+#else
     if (arg1 != NULL)
     {
         if (((f32*)arg1)[12] < next)
@@ -6186,6 +6541,7 @@ void chrlvUpdateAimendbackShoulders(ChrRecord *self, void *arg1, s32 same, s32 s
             next_rshoulder = ((f32*)arg1)[17] * next_lshoulder;
         }
     }
+#endif
 
     if (swap != 0)
     {
@@ -6366,8 +6722,30 @@ void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item
     f32 phi_f2_4; // sp44
     s32 padding; // unused
     s32 phi_v1;
+#ifdef GE_ONLINE
+    s32 coopSavedPlayer = -1;   /* D1080 */
+#endif
 
+#ifdef GE_ONLINE
+    netCoopProbeShotCall(self);   /* D1081: GE_NETCOOPDMG (inert unless set) */
+    player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+    /* D1080 RULE-2 (standing grant 2026-10-21): the shot is aimed at the
+     * co-op target, but its damage and hit-flash act on the CURRENT player
+     * (bondviewCallRecordDamageKills / ...DamageShowTime). The host's single
+     * AI pass has either seat current, so hits landed on the wrong player.
+     * Make the target current for this function, as the hit path at
+     * set_cur_player (~2757) does. Co-op only. */
+    {
+        s32 coopTgt = netCoopActive() ? getPlayerPointerIndex(player_prop) : -1;
+        coopSavedPlayer = get_cur_playernum();
+        if (coopTgt >= 0 && coopTgt != coopSavedPlayer)
+            set_cur_player(coopTgt);
+        else
+            coopSavedPlayer = -1;
+    }
+#else
     player_prop = getCurrentPlayerProp();
+#endif
     self_prop = self->prop;
 
     dx = player_prop->pos.f[0] - self_prop->pos.f[0];
@@ -6459,7 +6837,13 @@ void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item
                 t2 *= 3.0f;
             }
 
+#ifdef GE_ONLINE
+            netCoopProbeDmg(self, t2, 0);   /* D1081: GE_NETCOOPDMG */
+#endif
             bondviewCallRecordDamageKills(t2, subroty, -1, 1);
+#ifdef GE_ONLINE
+            netCoopProbeDmg(self, t2, 1);
+#endif
 
             self->shotbondsum = 0.0f;
 
@@ -6469,6 +6853,10 @@ void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item
             }
         }
     }
+#ifdef GE_ONLINE
+    if (coopSavedPlayer >= 0)
+        set_cur_player(coopSavedPlayer);   /* D1080 */
+#endif
 }
 
 
@@ -6586,7 +6974,11 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
         sp27C = 0;
         sp278 = 0;
         prop_selfchr = weapon_prop->chr;
+#ifdef GE_ONLINE
+        player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         player_prop = getCurrentPlayerProp();
+#endif
         phi_v1 = 1;
 
         if (self->actiontype == ACT_ATTACK)
@@ -7826,7 +8218,11 @@ void chrlvTickAttackWalk(ChrRecord *self)
 
     self_model = self->model;
     self_prop = self->prop;
+#ifdef GE_ONLINE
+    player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     player_prop = getCurrentPlayerProp();
+#endif
     self->act_attackwalk.clock_timer30 += g_ClockTimer;
     self->lastwalk60 = g_GlobalTimer;
 
@@ -9083,8 +9479,16 @@ void chrlvTravelTick(ChrRecord *self, coord3d *arg1, StandTile *arg2, struct way
 
         if ((phi_s3 == NULL) || ((self->hidden & CHRHIDDEN_OFFSCREEN_PATROL) != 0))
         {
-            if ((objecthandlerGetModelAnim(self->model) == ANIMREC(&ANIM_DATA_idle_unarmed))
-                || (objecthandlerGetModelAnim(self->model) == ANIMREC(&ANIM_DATA_idle)))
+#ifdef PORT
+            if ((objecthandlerGetModelAnim(self->model) == (struct ModelAnimation *)((s32)&ANIM_DATA_idle_unarmed + (uintptr_t)&ptr_animation_table->data))
+#else
+            if ((objecthandlerGetModelAnim(self->model) == (struct ModelAnimation *)((s32)&ANIM_DATA_idle_unarmed + (s32)&ptr_animation_table->data))
+#endif
+#ifdef PORT
+                || (objecthandlerGetModelAnim(self->model) == (struct ModelAnimation *)((s32)&ANIM_DATA_idle + (uintptr_t)&ptr_animation_table->data)))
+#else
+                || (objecthandlerGetModelAnim(self->model) == (struct ModelAnimation *)((s32)&ANIM_DATA_idle + (s32)&ptr_animation_table->data)))
+#endif
             {
                 if (self->actiontype == ACT_PATROL)
                 {
@@ -9369,6 +9773,25 @@ void chrlvTickPatrol(ChrRecord *self)
 }
 
 
+#ifdef GE_ONLINE
+/* D1072 H4: set by chrlvAllChrTick around its loop. The BG pass runs once per
+ * frame outside the viewport loop, so its owner test cannot use the
+ * (indeterminate) current player. */
+static s32 sCoopBgPass = 0;
+
+/* D1072 H4: while a co-op stage is loaded, campaign AI and the action switch
+ * run only on the host's sim-owner pass (never on the client). Player bodies
+ * (PROP_TYPE_VIEWER) are exempt. */
+static s32 coopChrSimBlocked(ChrRecord *self)
+{
+    if (!netCoopActive())
+        return 0;
+    if (self->prop != NULL && self->prop->type == PROP_TYPE_VIEWER)
+        return 0;
+    return !(sCoopBgPass ? netCoopSimOwnerFrame() : netCoopSimOwner());
+}
+#endif
+
 /**
  * Address 0x7F0326BC.
 */
@@ -9383,6 +9806,23 @@ void chrlvActionTick(ChrRecord *self)
             self->sleep = 0;
         }
 
+#ifdef GE_ONLINE
+        s32 coopViewer;
+
+        /* D1072 H4: non-owner pass / client: no timers, no ai(), no action switch */
+        if (coopChrSimBlocked(self))
+        {
+            return;
+        }
+
+        coopViewer = (self->prop != NULL && self->prop->type == PROP_TYPE_VIEWER);
+
+        if (!sCoopBgPass && !coopViewer)
+        {
+            netCoopProbeChrSim();
+        }
+#endif
+
         if ((self->hidden & CHRHIDDEN_TIMER_ACTIVE) != 0)
         {
             self->timer60 += g_ClockTimer;
@@ -9394,6 +9834,12 @@ void chrlvActionTick(ChrRecord *self)
         {
             self->sleep = 0;
             ai(self, PROP_TYPE_CHR);
+#ifdef GE_ONLINE
+            if (!coopViewer)
+            {
+                netCoopProbeAi(sCoopBgPass); /* D1072 H4: GE_NETCOOPPROBE */
+            }
+#endif
 
             switch (self->actiontype)
             {
@@ -9487,10 +9933,16 @@ void chrlvAllChrTick(void)
 
     max = get_numguards();
 
+#ifdef GE_ONLINE
+    sCoopBgPass = 1; /* D1072 H4: BG scripts run on the host once per frame, never on the client */
+#endif
     for (i=0; i<g_ActiveChrsCount; i++)
     {
         chrlvActionTick(&g_ActiveChrs[i]);
     }
+#ifdef GE_ONLINE
+    sCoopBgPass = 0;
+#endif
 
     g_SeenBondRecentlyGuardCount = 0;
 
@@ -9565,7 +10017,12 @@ f32 get_distance_actor_to_position(ChrRecord *self, coord3d *pos)
 */
 f32 chrGetAngleToBond(ChrRecord *self)
 {
+#ifdef GE_ONLINE
+    /* D1061 (D1054 piece 3): the angle to the guard's owned target. */
+    return get_distance_actor_to_position(self, &coopAiGetTargetProp(self)->pos);
+#else
     return get_distance_actor_to_position(self, &getCurrentPlayerProp()->pos);
+#endif
 }
 
 
@@ -9617,7 +10074,11 @@ coord3d *chrlvGetChrOrPresetLocation(ChrRecord *self, s32 flags, s32 lookup_id, 
         return &preset_pad->pos;
     }
 
+#ifdef GE_ONLINE
+    player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     player_prop = getCurrentPlayerProp();
+#endif
     *stan = (StandTile *) player_prop->stan;
 
     return &player_prop->pos;
@@ -9631,7 +10092,11 @@ f32 chrGetAngleFromBond(ChrRecord *self)
 {
     f32 radBondHeading   = bondviewGetPlayerYawRadians();
     PropRecord *myprop   = self->prop;
+#ifdef GE_ONLINE
+    PropRecord *bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     PropRecord *bondprop = getCurrentPlayerProp();
+#endif
     f32 anglebetween     = atan2f(myprop->pos.x - bondprop->pos.x, myprop->pos.z - bondprop->pos.z);
     f32 radFromBond      = anglebetween - radBondHeading;
 
@@ -9656,7 +10121,13 @@ f32 chrGetDistanceToBond(ChrRecord *guardData)
     float zDiff;
 
     guardPosData = guardData->prop;
+#ifdef GE_ONLINE
+    /* D1061 (D1054 piece 3): the distance to the owned target (the
+     * hearing path measures the noiser separately). */
+    playerPosData = coopAiGetTargetProp(guardData);
+#else
     playerPosData = getCurrentPlayerProp();
+#endif
     xDiff = playerPosData->pos.x - guardPosData->pos.x;
     yDiff = playerPosData->pos.y - guardPosData->pos.y;
     zDiff = playerPosData->pos.z - guardPosData->pos.z;
@@ -9715,7 +10186,11 @@ bool check_if_room_for_preset_loaded(ChrRecord *self, s32 padnum)
 
     if (padstan)
     {
+#ifdef PORT
+        return portRoomGameplayVisible(getTileRoom(padstan)); /* D466 */
+#else
         return getROOMID_isRendered(getTileRoom(padstan));
+#endif
     }
 
     return FALSE;
@@ -9838,7 +10313,11 @@ f32 chrGetDistanceFromBondToPad(ChrRecord *self, s32 padid)
     PropRecord *bondprop;
     PadRecord *pad;
 
+#ifdef GE_ONLINE
+    bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     bondprop = getCurrentPlayerProp();
+#endif
     padid    = chrResolvePadId(self, padid);
 
     if (isNotBoundPad(padid))
@@ -10069,7 +10548,11 @@ bool chrGoToBond(ChrRecord *self, SPEED speed)
 
     if (chrIsNotDeadOrShot(self) && (g_SeenBondRecentlyGuardCount < 10))
     {
+#ifdef GE_ONLINE
+        bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop = getCurrentPlayerProp();
+#endif
 
         if (plot_course_for_actor(self, &bondprop->pos, bondprop->stan, speed))
         {
@@ -10079,6 +10562,7 @@ bool chrGoToBond(ChrRecord *self, SPEED speed)
 
     return FALSE;
 }
+
 
 
 /**
@@ -10388,7 +10872,11 @@ bool check_2328_preset_set_with_method(ChrRecord *self, u8 quadrant)
     if ((quadrant == QUADRANT_2NDWPTOTARGET) || (quadrant == QUADRANT_20))
     {
         myprop               = self->prop;
+#ifdef GE_ONLINE
+        bondprop             = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
         bondprop             = getCurrentPlayerProp();
+#endif
         myclosestwaypoint    = chrlvStanPathRelated(&myprop->pos, myprop->stan);
         bondsclosestwaypoint = chrlvStanPathRelated(&bondprop->pos, bondprop->stan);
 
@@ -10446,7 +10934,11 @@ bool sub_GAME_7F033AAC(ChrRecord *self, u8 padnum)
     }
 
     sp1C           = bondviewGetPlayerYawRadians();
+#ifdef GE_ONLINE
+    bondprop       = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     bondprop       = getCurrentPlayerProp();
+#endif
     bondnearestpad = chrlvFindPathNeighborRelated(&bondprop->pos, bondprop->stan, sp1C, padnum);
 
     if (bondnearestpad >= 0)
@@ -10571,7 +11063,11 @@ s32 chrIsTargetNearlyInSight(ChrRecord *self)
     coord3d sp48;
     coord3d sp3C;
 
+#ifdef GE_ONLINE
+    player_prop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     player_prop = getCurrentPlayerProp();
+#endif
     self_prop   = self->prop;
     stan        = self_prop->stan;
 
@@ -10608,7 +11104,11 @@ s32 chrIsPosOffScreen(coord3d *arg0, StandTile *tile)
 
     offscreen = TRUE;
 
+#ifdef PORT
+    if (portRoomGameplayVisible(getTileRoom(tile)) && portFogPositionVisibleGameplay(arg0->f, 0.0f)) /* D466 */
+#else
     if (getROOMID_isRendered(getTileRoom(tile)) && fogPositionIsVisibleThroughFog(arg0, 0.0f))
+#endif
     {
         if (bgGet2dBboxByRoomId(getTileRoom(tile), &box))
         {
@@ -10810,7 +11310,11 @@ bool check_if_actor_is_at_preset(ChrRecord *self, s32 padnum)
     PropRecord *bondprop;
     PadRecord  *pad;
 
+#ifdef GE_ONLINE
+    bondprop = coopAiGetTargetProp(self);   /* D1061 (D1054 piece 3) */
+#else
     bondprop = getCurrentPlayerProp();
+#endif
     padnum   = chrResolvePadId(self, padnum);
 
     if (isNotBoundPad(padnum))

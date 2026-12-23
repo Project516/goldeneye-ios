@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #endif
 #include "sky.h"
+#ifdef PORT
+#include "floatvtx.h" /* D245: G_FLOATVTX_EXT */
+#include "envflag.h"
+#endif
 #include "player.h"
 #include "unk_092E50.h"
 #include "bondview.h"
@@ -14,8 +18,22 @@
 #include "othermodemicrocode.h"
 #include "fr.h"
 #include "image_bank.h"
+#ifdef PORT
+#include "dyn.h"
+#ifdef PORT
+#include "envflag.h"   /* cached getenv for hot-path probes */
+#endif
+#endif
 
 #define SKYABS(val) (val >= 0.0f ? (val) : -(val))
+
+#ifdef PORT
+/* D227 (M-95): forward decls -- the two fan-drawing blocks that call these
+ * (further down this file) come before the static definitions themselves.
+ * See the comment above skyPortBeginFan()'s definition. */
+static void skyPortBeginFan(SkyRelated38 *v, s32 n);
+static void skyPortEndFan(void);
+#endif
 
 // bss
 s32 g_SkyStageNum;
@@ -322,14 +340,19 @@ Gfx *skyRender(Gfx *gdl)
     env = fogGetCurrentEnvironmentp();
 
 #ifdef PORT
-    if (getenv("GE_D176")) {
+    if (GE_ENVFLAG("GE_D176")) {
         static int n = 0;
         if (n++ < 4)
             fprintf(stderr, "D176 sky: Clouds=%d RGB=%d,%d,%d SkyImageId=%d CloudRGB=%.1f,%.1f,%.1f "
-                    "CloudRepeat=%.2f players=%d IsWater=%d\n",
+                    "CloudRepeat=%.2f players=%d IsWater=%d "
+                    /* D229: the water quad's shade comes from these. */
+                    "WaterRGB=%.1f,%.1f,%.1f WaterImageId=%d WaterRepeat=%.2f WaterConcavity=%.1f\n",
                     env->Clouds, env->Red, env->Green, env->Blue, env->SkyImageId,
                     (double)env->CloudRed, (double)env->CloudGreen, (double)env->CloudBlue,
-                    (double)env->CloudRepeat, getPlayerCount(), env->IsWater);
+                    (double)env->CloudRepeat, getPlayerCount(), env->IsWater,
+                    (double)env->WaterRed, (double)env->WaterGreen, (double)env->WaterBlue,
+                    env->WaterImageId, (double)env->WaterRepeat,
+                    (double)env->WaterConcavity);
     }
 #endif
 
@@ -378,7 +401,7 @@ Gfx *skyRender(Gfx *gdl)
     sp52c = skyIsScreenCornerInSky(&sp680, &sp620, &sp580);
 
 #ifdef PORT
-    if (getenv("GE_D176")) {
+    if (GE_ENVFLAG("GE_D176")) {
         static int m = 0;
         if (m++ < 3) {
             coord3d *eye = bondviewGetCurrentPlayersPosition();
@@ -892,6 +915,11 @@ Gfx *skyRender(Gfx *gdl)
             gdl = sub_GAME_7F09343C(gdl, 0); // ???
             gDPSetRenderMode(gdl++, G_RM_OPA_SURF, G_RM_OPA_SURF2);
 
+#ifdef PORT
+            /* D227 (M-95): one shared wScale for every triangle drawn from
+             * this sp274[] fan -- see skyPortBeginFan() above. */
+            skyPortBeginFan(sp274, s1);
+#endif
             if (s1 == 4)
             {
                 gdl = skyRenderTri(gdl, &sp274[0], &sp274[1], &sp274[3], 130.0f, TRUE);
@@ -916,6 +944,9 @@ Gfx *skyRender(Gfx *gdl)
             {
                 gdl = skyRenderTri(gdl, &sp274[0], &sp274[1], &sp274[2], 130.0f, TRUE);
             }
+#ifdef PORT
+            skyPortEndFan();
+#endif
         }
     }
 
@@ -1335,6 +1366,12 @@ Gfx *skyRender(Gfx *gdl)
             sp94[i].unk2c = skyClamp(sp94[i].unk2c, getPlayer_c_screentop() * 4.0f, (getPlayer_c_screentop() + getPlayer_c_screenheight()) * 4.0f - 1.0f);
         }
 
+#ifdef PORT
+        /* D227 (M-95): one shared wScale for every triangle drawn from this
+         * sp94[] fan -- see skyPortBeginFan() above. Computed from unk0c,
+         * which none of the position overrides below touch. */
+        skyPortBeginFan(sp94, s1);
+#endif
         if (s1 == 4)
         {
             if (((sp538 << 3) | (sp534 << 2) | (sp530 << 1) | sp52c) == 12)
@@ -1389,6 +1426,9 @@ Gfx *skyRender(Gfx *gdl)
         {
             gdl = skyRenderTri(gdl, &sp94[0], &sp94[1], &sp94[2], 130.0f, TRUE);
         }
+#ifdef PORT
+        skyPortEndFan();
+#endif
     }
 
     return gdl;
@@ -1473,6 +1513,258 @@ bool skyVerticesAreTheSame(SkyRelated38 *arg0, SkyRelated38 *arg1)
     f1 = arg0->unk2c - arg1->unk2c;
     return sqrtf((f0 * f0) + (f1 * f1)) < 1.0f ? TRUE : FALSE;
 }
+
+#ifdef PORT
+#include "port_math.h"   /* floorf below: real system math (D973) */
+/* D227 (M-95): the two fan-drawing blocks below (the sp274[]/sp94[] arrays
+ * further down this file) each populate up to 5 SkyRelated38 verts once,
+ * then issue 1-3 separate skyRenderTri/skyRenderFull calls that each draw a
+ * different triangle from that SAME shared vertex pool. skyPortRenderPoly
+ * used to compute its wScale locally from only the 2-4 verts of whichever
+ * call it's currently servicing -- so two triangles sharing an edge/vertex
+ * could each independently pick a different wScale for that shared vertex,
+ * and since Vtx.ob[] is s16, quantize it to two slightly different values.
+ * That crack at a shared triangle edge is the "two-halves seam" defect
+ * (findings.md D227) -- confirmed by a headless capture showing a static-
+ * frame crease, screenshot docs/img/bugs/d227-sky-seam-statue.png.
+ *
+ * Fix: the two call sites compute one shared wScale across the WHOLE fan
+ * (every vertex about to be drawn this frame, not just one call's 2-4) via
+ * skyPortBeginFan() right after populating their vertex array, before the
+ * first skyRenderTri/skyRenderFull call; skyPortRenderPoly uses that shared
+ * value instead of recomputing locally. skyPortEndFan() clears it so a
+ * hypothetical future caller that forgets to call skyPortBeginFan() falls
+ * back to the old per-call-local computation instead of reusing a stale
+ * value.
+ *
+ * D227 (M-98): the same per-call-local mistake was still present one field
+ * over -- skyPortRenderPoly's S/T fold (foldS/foldT, below) was computed
+ * from only the current call's own 2-4 verts, same as wScale used to be.
+ * M-95 only shared wScale; it never touched the fold, so the seam it was
+ * meant to close persisted (confirmed by human playtest, M-96). Two
+ * triangles in one fan sharing an edge vertex can each independently floor
+ * that vertex's S/T to a different multiple of 64 texels; the *visual*
+ * result is supposed to be identical (GL_REPEAT has period 64), but each
+ * triangle bakes its own copy of the shared vertex into its own Vtx buffer
+ * at `(S - fold) * 32`, and two folds differing by 64 texels produce tc
+ * values differing by exactly 2048 (64*32) -- an s16-precision difference
+ * big enough to read as a crack at the shared edge, not just any leftover
+ * discontinuity. Fixed the same way as wScale: fold once across the whole
+ * fan in skyPortBeginFan(), thread it through instead of recomputing. */
+static f32 s_skyFanWScale = 0.0f; /* 0 = not set; per-call fallback */
+static f32 s_skyFanFoldS = 0.0f;
+static f32 s_skyFanFoldT = 0.0f;
+static bool s_skyFanFoldSet = FALSE;
+
+/*
+ * D227 (M-100): the fix for the real defect, on top of the two above.
+ *
+ * THE UNIT BUG. M-82 ("D176(a) Defect 1") read unk20/unk24 as texel counts and
+ * so baked tc as (S - fold) * 32, converting texels to tc's S10.5 units. They
+ * are not texel counts. They are set in skyRender as worldpos * 0.1f (see the
+ * sp4b4[].unk0c/unk10 assignments) and handed to the RDP's coefficient block
+ * unscaled (skyRenderTri: S * unk34 * sp368), so they are already in the RDP's
+ * native S10.5 1/32-texel units. The extra *32 made every sky texture
+ * coordinate 32x too large, which caused three symptoms at once:
+ *
+ *   1. D227 itself. One quad's S/T then spanned ~30,000 *texels* where an s16
+ *      tc holds +/-1024, so 7 of a quad's 8 coordinates overflowed and wrapped
+ *      to arbitrary values (measured, GE_D227V probe, -level_41 frame 350).
+ *      The rasteriser interpolated between garbage: that is what the "two sky
+ *      processes" / starburst was. The quad splits on the 0-3 diagonal
+ *      (gSP2Triangles below) and verts 0 and 3 are exactly the two that keep
+ *      one coordinate in range, hence two differently-wrong screen halves.
+ *   2. The sky tiling ~32x too finely (466 repeats of the 64-texel cloud
+ *      across one quad instead of ~15).
+ *   3. The sky scrolling ~32x too fast -- the long-standing "N64 sky is nearly
+ *      static, ours races" complaint (M-96), measured at ~7 px/tick in M-98.
+ *      g_SkyCloudOffset advances 1 unit/tick, which is 1/32 texel, not 1.
+ *
+ * Reading the units correctly fixes all three: tc = (S - fold), 1:1, and the
+ * ~30,000-unit span fits an s16 unaided. That is also why the original N64 code
+ * needs no tessellation here -- it never had a range problem to solve.
+ *
+ * M-95's shared wScale and M-98's shared fold stay: they were real bugs, and
+ * per-fan consistency is still what keeps shared vertices bit-identical
+ * between the fan's primitives.
+ *
+ * (The tile-shift "safety valve" described here before went with the s16 sky
+ * vertex path it served: that path was removed 2026-09-30 and its leftover
+ * capture/shift code on 2026-10-02. The float path has no s16 range limit.)
+ */
+
+/* One tile period expressed in unk20/unk24's units: 64 texels * 32 = 2048.
+ * The fold must be a whole number of these or the rebase shifts the texture. */
+#define SKY_TC_WRAP 2048
+
+/* D227 (M-95/M-98): compute the per-fan wScale and S/T fold shared by every
+ * primitive of one fan (see above). */
+static void skyPortBeginFan(SkyRelated38 *v, s32 n)
+{
+    f32 maxAbsW = 0.0f;
+    f32 minS, minT, maxS, maxT;
+    s32 i;
+    for (i = 0; i < n; i++)
+    {
+        f32 aw = SKYABS(v[i].unk0c);
+        if (aw > maxAbsW) maxAbsW = aw;
+    }
+    s_skyFanWScale = (maxAbsW > 30000.0f) ? (maxAbsW / 30000.0f) : 1.0f;
+
+    minS = maxS = v[0].unk20;
+    minT = maxT = v[0].unk24;
+    for (i = 1; i < n; i++)
+    {
+        if (v[i].unk20 < minS) minS = v[i].unk20;
+        if (v[i].unk24 < minT) minT = v[i].unk24;
+        if (v[i].unk20 > maxS) maxS = v[i].unk20;
+        if (v[i].unk24 > maxT) maxT = v[i].unk24;
+    }
+    s_skyFanFoldS = (f32) ((s32) floorf(minS / (f32) SKY_TC_WRAP) * SKY_TC_WRAP);
+    s_skyFanFoldT = (f32) ((s32) floorf(minT / (f32) SKY_TC_WRAP) * SKY_TC_WRAP);
+    s_skyFanFoldSet = TRUE;
+}
+
+static void skyPortEndFan(void)
+{
+    s_skyFanWScale = 0.0f;
+    s_skyFanFoldSet = FALSE;
+}
+
+/*
+ * D176(a) Path B (M-46) -- black-sky fix. Full rationale in
+ * docs/dev/findings.md section F, "D176(a)".
+ *
+ * skyRenderTri / skyRenderFull normally build their geometry as a verbatim
+ * N64 RDP triangle command, chopped into 32-bit halves and carried as
+ * gImmp1(G_RDPHALF_1 / _CONT / _2, word) pairs for GE's modified RSP ucode
+ * (rsp/graphics/gmain.s) to reassemble and DMA to the RDP as an edge-walked
+ * G_TRI_FILL / G_TRI_SHADE_TXTR. The PC software RSP (port/fast3d) has no RDP
+ * triangle rasteriser and deliberately drops G_RDPHALF_* (gfx_pc.cpp), so
+ * every cloud-sky level rendered a solid black upper half.
+ *
+ * The SkyRelated38 verts handed to these functions are already fully
+ * screen-space projected by sub_GAME_7F097388:
+ *   unk28 = screenX * 4, unk2c = screenY * 4, unk30 = screenZ (0..0x7fff),
+ *   unk34 = 1/w, unk20 / unk24 = S / T, r/g/b/a = per-vertex colour.
+ * Under PORT we skip the RDPHALF encode entirely and re-emit the same
+ * triangle(s) as an ordinary gSPVertex + gSP*Triangle batch under a
+ * pixel-space ortho projection the software RSP can consume. The combiner
+ * (SHADE,ENV,TEXEL0,ENV), env colour and texSelect(&skywaterimages[...])
+ * are all already emitted by the caller. This is a pure N64-RSP-idiom
+ * substitution (same class as the G_TRI4 / dynamic-lighting PORT branches
+ * elsewhere in src/): the N64 (#else) path below is byte-for-byte unchanged.
+ */
+static Gfx *skyPortRenderPoly(Gfx *gdl, SkyRelated38 **v, s32 nverts)
+{
+    f32 l = getPlayer_c_screenleft();
+    f32 t = getPlayer_c_screentop();
+    f32 r = l + getPlayer_c_screenwidth();
+    f32 b = t + getPlayer_c_screenheight();
+    s32 i;
+
+    /* D176(a) Defect 1 (M-82), as corrected by D227 (M-100): unk20/unk24 are
+     * S/T for the 64x64 cloud tile (s_skywaterimages[0]) in Vtx.tc's own S10.5
+     * 1/32-texel units -- NOT texels, which is what M-82 assumed when it baked
+     * tc as S * 32. They still reach tens of thousands near the horizon, so the
+     * fold is still needed: GL_REPEAT has period tex_width (64 texels =
+     * SKY_TC_WRAP units), so folding every vertex of the fan by the SAME
+     * multiple of that drops magnitudes into s16 range while preserving
+     * inter-vertex deltas (hence the interpolated texture) exactly. With the
+     * units read correctly the spans fit unaided and no Defect-2 tessellation
+     * is required. */
+    f32 foldS, foldT;
+    /* D227 (M-98): prefer the whole-fan fold set by skyPortBeginFan() so
+     * every triangle in a multi-call fan bakes its shared vertices against
+     * the same S/T origin (see the comment above skyPortBeginFan()). Falls
+     * back to the old per-call-local computation if unset. */
+    if (s_skyFanFoldSet)
+    {
+        foldS = s_skyFanFoldS;
+        foldT = s_skyFanFoldT;
+    }
+    else
+    {
+        foldS = v[0]->unk20;
+        foldT = v[0]->unk24;
+        for (i = 1; i < nverts; i++)
+        {
+            if (v[i]->unk20 < foldS) foldS = v[i]->unk20;
+            if (v[i]->unk24 < foldT) foldT = v[i]->unk24;
+        }
+        foldS = (f32) ((s32) floorf(foldS / (f32) SKY_TC_WRAP) * SKY_TC_WRAP);
+        foldT = (f32) ((s32) floorf(foldT / (f32) SKY_TC_WRAP) * SKY_TC_WRAP);
+    }
+
+    /* D176(a) "M-90" fix: skyPortRenderPoly used to place these verts under a
+     * plain pixel-space ORTHO projection, i.e. every vertex got w=1 and the
+     * GPU/software rasteriser interpolated tc *linearly in screen space*
+     * across the primitive. But unk20/unk24 (S/T) are texel coords on the
+     * world-space cloud plane, computed upstream (sub_GAME_7F097388) WITHOUT
+     * a perspective divide -- exactly like the RDP's own G_TRI_SHADE_TXTR
+     * coefficient block, which carries S*w'/T*w'/w' triples (see
+     * docs/dev/D176a-SKY-NOTES.md) and relies on the RDP's normal
+     * perspective-correct texture unit to divide back out per pixel. Linear
+     * interpolation instead of perspective-correct interpolation is only
+     * exact when every vertex shares the same w -- here the near (top of
+     * screen) and horizon-grazing (bottom) verts of one quad can differ by
+     * >20x in camera-space w (unk0c), so the S/T delta was smeared evenly
+     * across every screen pixel instead of being weighted toward the near
+     * vertices, producing a uniformly dense, aliased "hatching" over the
+     * whole sky and reading as "scrolls too fast / tiles too visibly" --
+     * the true per-pixel gradient should stay small until right at the
+     * horizon edge. Fix: build a real perspective (w != 1) transform so the
+     * existing fast3d vertex/triangle pipeline (same one every other
+     * textured draw in the game already relies on) does the perspective
+     * divide for us, exactly like the RDP would. Z is unused for the sky
+     * (draws first, into a cleared buffer -- M-46) so clip.z is left 0.
+     */
+    /* D245 (M-201): full-precision path. Hand fast3d the clip-space position
+     * (ndcX*w, ndcY*w, 0, w) and the folded S/T as floats (G_FLOATVTX_EXT,
+     * port/include/floatvtx.h) instead of squeezing them through s16 Vtx
+     * ob/tc: no wScale position quantisation, no 2^k tc shift. The fold is
+     * still applied (a multiple of the repeat period, exact under wrapping)
+     * to keep the float magnitudes small. */
+    {
+        PortFloatVtx *fv = (PortFloatVtx *) dynAllocateVertices(2 * (nverts < 3 ? 3 : nverts));
+
+        for (i = 0; i < nverts; i++)
+        {
+            f32 screenX = v[i]->unk28 * 0.25f;
+            f32 screenY = v[i]->unk2c * 0.25f;
+            f32 ndcX = 2.0f * ((screenX - l) / (r - l)) - 1.0f;
+            f32 ndcY = 1.0f - 2.0f * ((screenY - t) / (b - t));
+            f32 w = v[i]->unk0c;
+
+            fv[i].x = ndcX * w;
+            fv[i].y = ndcY * w;
+            fv[i].z = 0.0f;
+            fv[i].w = w;
+            fv[i].s = v[i]->unk20 - foldS;
+            fv[i].t = v[i]->unk24 - foldT;
+            fv[i].r = (u8) v[i]->r;
+            fv[i].g = (u8) v[i]->g;
+            fv[i].b = (u8) v[i]->b;
+            fv[i].a = (u8) v[i]->a;
+        }
+
+        gSPClearGeometryMode(gdl++, G_LIGHTING | G_CULL_BOTH | G_FOG);
+        gSPSetGeometryMode(gdl++, G_SHADE | G_SHADING_SMOOTH);
+        gSPFloatVertexExt(gdl++, fv, nverts, 0);
+
+        if (nverts >= 4)
+        {
+            gSP2Triangles(gdl++, 0, 1, 3, 0, 3, 2, 0, 0);
+        }
+        else
+        {
+            gSP1Triangle(gdl++, 0, 1, 2, 0);
+        }
+    }
+
+    return gdl;
+}
+#endif
 
 /*
 * Address: 0x7F097818
@@ -1619,6 +1911,18 @@ Gfx *skyRenderTri(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated38
 
     sp440 = 1.0f / sp444;
 
+#ifdef PORT
+    {
+        /* D176(a) Path B: re-emit as screen-space geometry (see skyPortRenderPoly).
+         * skyRenderTri is only ever called textured in this file; `textured` is
+         * honoured only in that the caller has set the textured combiner. */
+        SkyRelated38 *portv[3];
+        portv[0] = arg1;
+        portv[1] = arg2;
+        portv[2] = arg3;
+        return skyPortRenderPoly(gdl, portv, 3);
+    }
+#else
     sp484 = arg1;
     sp480 = arg2;
     sp47c = arg3;
@@ -1966,6 +2270,7 @@ Gfx *skyRenderTri(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated38
         gImmp1(gdl++, G_RDPHALF_1, (spb8 & 0x0000ffff) << 16 | (spb4 & 0x0000ffff));
         gImmp1(gdl++, G_RDPHALF_2, (spb0 & 0x0000ffff) << 16 | (spac & 0x0000ffff));
     }
+#endif
 
     return gdl;
 }
@@ -2120,6 +2425,18 @@ Gfx *skyRenderFull(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated3
 
     sp484 = 1.0f / sp488;
 
+#ifdef PORT
+    {
+        /* D176(a) Path B: re-emit the sky quad as screen-space geometry
+         * (see skyPortRenderPoly). arg1..arg4 are TL,TR,BL,BR corners. */
+        SkyRelated38 *portv[4];
+        portv[0] = arg1;
+        portv[1] = arg2;
+        portv[2] = arg3;
+        portv[3] = arg4;
+        return skyPortRenderPoly(gdl, portv, 4);
+    }
+#else
     sp4cc = arg1;
     sp4c8 = arg2;
     sp4c4 = arg3;
@@ -2484,6 +2801,7 @@ Gfx *skyRenderFull(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated3
         gImmp1(gdl++, G_RDPHALF_1, (spb0 & 0x0000ffff) << 16 | (spac & 0x0000ffff));
         gImmp1(gdl++, G_RDPHALF_2, (spa8 & 0x0000ffff) << 16 | (spa4 & 0x0000ffff));
     }
+#endif
 
     return gdl;
 }

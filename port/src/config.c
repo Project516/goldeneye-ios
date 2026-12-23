@@ -25,11 +25,12 @@
 #include "platform.h"
 #include "system.h"
 #include "config.h"
+#include "envflag.h"
 
 /*
  * [Debug] knobs mirroring the dev env vars. The env var always wins so
  * existing scripts (tools_pc/*.sh) are unaffected; the ini is a fallback for
- * interactive runs. GE_DETERM is design-only (D117) and has no code path, so
+ * interactive runs. GE_DETERM is env-only (D117; implemented in libultra.c), so
  * it is not mirrored.
  */
 static char dbgFrameDump[128] = "";   /* mirrors GE_PCDUMP ("lo-hi[:step]") */
@@ -43,14 +44,14 @@ PD_CONSTRUCTOR static void configDebugInit(void)
 
 const char *configGetFrameDump(void)
 {
-    const char *e = getenv("GE_PCDUMP");
+    const char *e = GE_ENVSTR("GE_PCDUMP");   /* per frame (videoPreSwapCapture) */
     if (e && *e) return e;
     return dbgFrameDump[0] ? dbgFrameDump : NULL;
 }
 
 int configGetInputLog(void)
 {
-    return getenv("GE_INPUTLOG") ? 1 : dbgInputLog;
+    return GE_ENVFLAG("GE_INPUTLOG") ? 1 : dbgInputLog;   /* several calls per poll */
 }
 
 #define MAX_OPTIONS 256
@@ -221,6 +222,17 @@ static char *trim(char *s)
     return s;
 }
 
+/* D472: unknown ge007.ini keys seen by the last configLoad. */
+static int s_unknownKeys;
+static char s_unknownFirst[48];
+
+/* Keys the port used to write and has since retired: dropped silently
+ * (not counted as unknown) and not written back by configSave. */
+static const char *const kRetiredKeys[] = {
+    "Input.MenuPointerMode",   /* D574 */
+    "Input.MenuPointerSpeed",  /* D574 */
+};
+
 static void applyKV(const char *dottedKey, const char *val)
 {
     for (int i = 0; i < numIntOpts; i++) {
@@ -268,7 +280,81 @@ static void applyKV(const char *dottedKey, const char *val)
             return;
         }
     }
+    for (size_t r = 0; r < sizeof(kRetiredKeys) / sizeof(kRetiredKeys[0]); r++) {
+        if (ci_eq(kRetiredKeys[r], dottedKey)) return;  /* D574 */
+    }
     sysLogPrintf(LOG_NOTE, "config: unknown key '%s' (ignored)", dottedKey);
+    if (s_unknownKeys++ == 0) {   /* D472: surfaced once in the F10 overlay */
+        strncpy(s_unknownFirst, dottedKey, sizeof(s_unknownFirst) - 1);
+        s_unknownFirst[sizeof(s_unknownFirst) - 1] = 0;
+    }
+}
+
+int configUnknownKeyCount(void) { return s_unknownKeys; }
+const char *configUnknownKeyFirst(void) { return s_unknownFirst; }
+
+/* Preset plumbing (Original-N64 / port-defaults presets, D440;
+ * the D283 Deck preset): set / read a registered numeric option by its
+ * dotted key, with the same clamp a file load applies. Returns 1 if the key
+ * is registered as an int/uint/float option, 0 otherwise (strings are not
+ * preset material). */
+int configSetValue(const char *key, double v)
+{
+    for (int i = 0; i < numIntOpts; i++) {
+        if (ci_eq(intOpts[i].key, key)) {
+            int iv = (int)(v < 0 ? v - 0.5 : v + 0.5);
+            if (intOpts[i].min != intOpts[i].max) {
+                if (iv < intOpts[i].min) iv = intOpts[i].min;
+                if (iv > intOpts[i].max) iv = intOpts[i].max;
+            }
+            *intOpts[i].value = iv;
+            return 1;
+        }
+    }
+    for (int i = 0; i < numUIntOpts; i++) {
+        if (ci_eq(uintOpts[i].key, key)) {
+            unsigned int uv = (v <= 0) ? 0u : (unsigned int)(v + 0.5);
+            if (uintOpts[i].min != uintOpts[i].max) {
+                if (uv < uintOpts[i].min) uv = uintOpts[i].min;
+                if (uv > uintOpts[i].max) uv = uintOpts[i].max;
+            }
+            *uintOpts[i].value = uv;
+            return 1;
+        }
+    }
+    for (int i = 0; i < numFloatOpts; i++) {
+        if (ci_eq(floatOpts[i].key, key)) {
+            float fv = (float)v;
+            if (floatOpts[i].min != floatOpts[i].max) {
+                if (fv < floatOpts[i].min) fv = floatOpts[i].min;
+                if (fv > floatOpts[i].max) fv = floatOpts[i].max;
+            }
+            *floatOpts[i].value = fv;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 if the last configLoad read this registered int key from the ini (0 on a
+ * fresh install or an ini that predates the key). Lets a default depend on
+ * "the user never chose" (D578 gamescope VSync default). */
+int configIntKeyWasLoaded(const char *key)
+{
+    for (int i = 0; i < numIntOpts; i++)
+        if (ci_eq(intOpts[i].key, key)) return intOpts[i].seen;
+    return 0;
+}
+
+int configGetValue(const char *key, double *out)
+{
+    for (int i = 0; i < numIntOpts; i++)
+        if (ci_eq(intOpts[i].key, key)) { *out = *intOpts[i].value; return 1; }
+    for (int i = 0; i < numUIntOpts; i++)
+        if (ci_eq(uintOpts[i].key, key)) { *out = *uintOpts[i].value; return 1; }
+    for (int i = 0; i < numFloatOpts; i++)
+        if (ci_eq(floatOpts[i].key, key)) { *out = *floatOpts[i].value; return 1; }
+    return 0;
 }
 
 void configLoad(void)
@@ -283,6 +369,8 @@ void configLoad(void)
 
     char line[512];
     char section[64] = "";
+    s_unknownKeys = 0;
+    s_unknownFirst[0] = 0;
     while (fgets(line, sizeof(line), f)) {
         char *p = trim(line);
         if (!*p || *p == '#' || *p == ';')

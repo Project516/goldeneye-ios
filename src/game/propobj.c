@@ -7,10 +7,21 @@
   ---------------------------------------------------------------------*/
 
 #ifdef PORT
-#include "n64mem.h"
+#include "porttick.h" /* D486 */
 #endif
 #include <ultra64.h>
+#if defined(PORT)
+#include "portaddr.h"
+#else
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #include <math.h>
+#ifdef PORT
+#include <stdio.h>  /* D202/M-65 diag probe only (doorSndProbe); remove with it */
+#include <stdlib.h>
+#include "audiotrace.h"  /* D202/M-71 diag probe only ([DISTVOL]); remove with it */
+#include <stddef.h>
+#endif
 #include <PR/libaudio.h>
 #include <assets/oddtextures.h>
 #include <bondgame.h>
@@ -30,6 +41,10 @@
 #include "chr.h"
 #include "chrai.h"
 #include "chraction.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1072 H5: co-op sim-owner predicate */
+#include <net/coopdoor.h> /* D1075 H7: co-op door use / door advance */
+#endif
 #include "chrobjdata.h"
 #include "explosion.h"
 #include "fr.h"
@@ -53,6 +68,10 @@
 #include "tex.h"
 #include "textrelated.h"
 #include "vtxstore.h"
+#ifdef PORT
+#include "envflag.h"   /* cached getenv for per-tick probes (D302) */
+#include "drawdistgameplay.h"
+#endif
 
 
 #if defined(VERSION_JP) || defined(VERSION_EU)
@@ -3636,6 +3655,10 @@ void sub_GAME_7F0442DC(PropRecord* prop)
     {
         mtx = modelFindNodeMtx(model->attachedto, model->attachedto_objinst, 0);
         prop->flags |= PROPFLAG_ONSCREEN;
+#ifdef PORT
+        /* D466: an embedded object is visible exactly when its parent is. */
+        portPropSetGameplayOnScreen(prop, prop->parent ? portPropGameplayOnScreen(prop->parent) : 1);
+#endif
         model->render_pos = (RenderPosView*)dynAllocate(model->obj->numMatrices << 6);
 
         matrix_4x4_multiply_homogeneous(mtx, &obj->embedment->matrix, (Mtxf*)model->render_pos);
@@ -3895,12 +3918,32 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
     {
         PropRecord *prop = &propss[*temp_s0];
 
+#ifdef PORT
+        /* D1183: Game.BodiesStay keeps corpses past the original's removal
+         * time (chraction.c chrlvTickDead); such a body no longer obstructs a
+         * door or a moving object, as it would be gone on the N64. Off = the
+         * original test. */
+        {
+            extern s32 portBodiesStay;
+            if (portBodiesStay && prop->type == PROP_TYPE_CHR && prop->chr != NULL &&
+                prop->chr->actiontype == ACT_DEAD &&
+                prop->chr->act_init.padding[0] >= CHRLV_TICK_DEAD_CHECK)
+            {
+                continue;
+            }
+        }
+#endif
         if (prop != argProp)
         {
             if ((prop->type == PROP_TYPE_VIEWER) || (prop->type == PROP_TYPE_CHR))
             {
                 temp_v0_2 = prop->obj;
+#ifdef PORT
+                /* D456: prop->obj and prop->chr share a union slot; for VIEWER/CHR props it is a ChrRecord. N64 read ObjectRecord.model @0x14 == ChrRecord.chrflags @0x14; read the named field. */
+                if ((prop->chr == NULL) || !(prop->chr->chrflags & CHRFLAG_HIDDEN))
+#else
                 if ((temp_v0_2 == NULL) || !((s32) temp_v0_2->model & 0x400))
+#endif
                 {
                     chrpropGetCollisionBounds(prop, &radius, &height, &arbitratyNumber);
 
@@ -4470,6 +4513,31 @@ s32 objTick(struct PropRecord *prop)
 			
 		}
 	}
+#ifdef GE_ONLINE
+	/* D1072 H5: the co-op client never owns object sim; the host keeps the retail
+	 * owner rule (a projectile's owner pass need not be shuffled position 0, so the
+	 * host is not narrowed to position 0 here). */
+	if (netCoopActive() && !netCoopSimOwnerFrame())
+	{
+		isSimOwner = FALSE;
+	}
+	/* D1075 H7(b): the door displacement advance (door7F054FB4, in the isSimOwner
+	 * block below) is turned off on the co-op client by the line above, which
+	 * froze a replicated door at the host's last event (D1076 probe: client
+	 * openPosition stayed 0.000 after the open event). The client advances ONLY
+	 * doors in the host-replicated table, with the same retail once-per-frame
+	 * guard; every other door effect (auto-close, linked waiting, fall-away) stays
+	 * host-only and arrives as door events. */
+	if (obj->type == PROPDEF_DOOR && netCoopDoorClientAdvances(prop->obj))
+	{
+		struct DoorRecord *clientDoor = (struct DoorRecord *) prop->obj;
+
+		if ((clientDoor->lastcalc60i < g_GlobalTimer) || (g_ClockTimer == 0))
+		{
+			door7F054FB4(clientDoor);
+		}
+	}
+#endif
 
     /**
      * sp100 is a PropRecord* but is used to store a color here. It should really be two
@@ -5504,7 +5572,15 @@ s32 objTick(struct PropRecord *prop)
 			targetYaw = poTruck->roty;
 			waypointPosition = NULL;
 
+#ifdef GE_ONLINE
+			/* D1072 H5: object ai() runs on the host's sim-owner pass only */
+			if (!netCoopActive() || netCoopSimOwner())
+			{
+				ai((PropDefHeaderRecord *) poTruck, 1);
+			}
+#else
 			ai((PropDefHeaderRecord *) poTruck, 1);
+#endif
 
 			if (poTruck->speedtime60 >= 0.0f)
 			{
@@ -5710,7 +5786,15 @@ s32 objTick(struct PropRecord *prop)
 		{
 			render_pad2F4 = (struct AircraftRecord *) obj;
 
+#ifdef GE_ONLINE
+			/* D1072 H5: object ai() runs on the host's sim-owner pass only */
+			if (!netCoopActive() || netCoopSimOwner())
+			{
+				ai((PropDefHeaderRecord *) render_pad2F4, 1);
+			}
+#else
 			ai((PropDefHeaderRecord *) render_pad2F4, 1);
+#endif
 
 			temp_s0_6 = render_pad2F4->model;
 
@@ -5722,7 +5806,7 @@ s32 objTick(struct PropRecord *prop)
 #endif
 				temp_s0_6 = render_pad2F4->model;
 
-				if (temp_s0_6->anim == (ModelAnimation *)N64_TO_HOST(animation_table_ptrs2[1])) /* D32/D33 */
+				if (temp_s0_6->anim == PORT_N64PTR(ModelAnimation, animation_table_ptrs2[1])) /* D32/D33 */
 				{
 					modelSetAnimTranslationScale(temp_s0_6, 10.438f);
 					setsubroty(render_pad2F4->model, M_PI_F);
@@ -5865,6 +5949,9 @@ s32 objTick(struct PropRecord *prop)
 		}
 	}
 
+#ifdef PORT
+	portD466SetLastPosVerdict(1); /* D466: forced-visible branches below are also gameplay-visible */
+#endif
 	if ((obj->type == PROPDEF_TANK) && (get_ptr_for_players_tank() == prop))
 	{
 		var_v1_5 = 1;
@@ -5886,6 +5973,9 @@ s32 objTick(struct PropRecord *prop)
 		}
 
 		prop->flags |= PROPFLAG_ONSCREEN;
+#ifdef PORT
+		portPropSetGameplayOnScreen(prop, portD466LastPosVerdict()); /* D466 */
+#endif
 		mtxs = dynAllocate(model->obj->numMatrices << 6);
 		model->render_pos = (RenderPosView *) mtxs;
 
@@ -6316,6 +6406,11 @@ s32 objTick(struct PropRecord *prop)
 
 			if ((autogun->is_active != 0) && (!(obj->flags & PROPFLAG_IS_DRONE_GUN)))
 			{
+#ifdef PORT
+				/* D486 (RULE-2): the shot counter advanced per frame; step it at the N64's 2-ticks-per-frame pace */
+				if (portN64FrameStep())
+				{
+#endif
 				autogun->unkAC = autogun->unkAC + 1;
 				sp13C = (autogun->unkAC & 1) == 0;
 
@@ -6323,6 +6418,9 @@ s32 objTick(struct PropRecord *prop)
 				{
 					sp138 = (autogun->unkAC & 1) == 1;
 				}
+#ifdef PORT
+				}
+#endif
 
 				if (autogun->unkC0 < g_GlobalTimer)
 				{
@@ -6417,7 +6515,12 @@ s32 objTick(struct PropRecord *prop)
 						if ((temp_f20_4 <= (((beam_xdiff * beam_xdiff) + (beam_ydiff * beam_ydiff)) + (beam_collisionTile * beam_collisionTile))) && (bondviewGetIfCurrentPlayerDamageShowTime() == 0))
 						{
 							temp_f0_35 = sqrtf(temp_f20_4);
+#ifdef PORT
+							/* D486: one shot now spans a 2-tick N64 frame below 2 ticks/frame, so charge that frame's delta (damage per second unchanged) */
+							var_f2_7 = (0.16f * (g_ClockTimer >= 2 ? OBJECT_INTERACTION_TIMER_DELTA : 2.0f)) * g_AutogunPendingDamageTick;
+#else
 							var_f2_7 = (0.16f * OBJECT_INTERACTION_TIMER_DELTA) * g_AutogunPendingDamageTick;
+#endif
 							if (temp_f0_35 > 200.0f)
 							{
 								var_f2_7 *= 200.0f / temp_f0_35;
@@ -7045,6 +7148,15 @@ Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorR
         vertices[1] = rodata->DisplayListCollisions.Vertices[1];
         vertices[2] = rodata->DisplayListCollisions.Vertices[2];
         vertices[3] = rodata->DisplayListCollisions.Vertices[3];
+#ifdef PORT
+        /* D940 (XBLA HD props, pre-approved inert hook): where the HD model
+         * has its own screen, the programme's corners go there; a no-op for
+         * every model not drawn HD (port/src/xblapropsdraw.c) */
+        {
+            extern void xblapropsScreenQuad(const void *obj, const void *node, void *vertices);
+            xblapropsScreenQuad(model->obj, node, vertices);
+        }
+#endif
 
         if ((u32)screen->tconfig < 100) 
         {
@@ -7200,7 +7312,11 @@ void sub_GAME_7F04AC20(PropRecord *prop, ModelRenderData *mrData, s32 arg2)
 
         if (destroyed)
         {
+#ifdef PORT
+            destroyed = (get_BONDdata_field_10E0() != NULL);
+#else
             destroyed = get_BONDdata_field_10E0();
+#endif
             destroyed = destroyed != 0;
         }
 
@@ -7703,18 +7819,18 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         adjust_height = 1;
     }
     
-    newverts = vtxstore_allocate(rodata->numVertices, 0x0b0b, model->obj, objGetDestroyedLevel(obj));
+    newverts = PORT_N64PTR(Vertex, vtxstore_allocate(rodata->numVertices, 0x0b0b, model->obj, objGetDestroyedLevel(obj)));
     
     if (newverts != NULL)
     {
-        if ((*vtxslot) != rodata->Vertices)
+        if (PORT_N64PTR(Vertex, *vtxslot) != rodata->Vertices)
         {
             for (i = 0, offset = 0; i < rodata->numVertices; i++, offset += sizeof(Vertex))
             {
-                *((Word4 *) (((u8 *) newverts) + offset)) = *((Word4 *) (((u8 *) (*vtxslot)) + offset));
+                *((Word4 *) (((u8 *) newverts) + offset)) = *((Word4 *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset));
             }
 
-            sub_GAME_7F09C044(*vtxslot);
+            sub_GAME_7F09C044(PORT_N64PTR(Vertex, *vtxslot));
         }
         else
         {
@@ -7728,9 +7844,9 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
     }
     else
     {
-        if ((*vtxslot) != rodata->Vertices)
+        if (PORT_N64PTR(Vertex, *vtxslot) != rodata->Vertices)
         {
-            sub_GAME_7F09C044(*vtxslot);
+            sub_GAME_7F09C044(PORT_N64PTR(Vertex, *vtxslot));
             *vtxslot = rodata->Vertices;
             obj->runtime_bitflags |= 4;
         }
@@ -7770,14 +7886,14 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         
         do
         {
-            if (((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y < ymin)
+            if (((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y < ymin)
             {
-                ymin = ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y;
+                ymin = ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y;
             }
             
-            if (ymax < ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y)
+            if (ymax < ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y)
             {
-                ymax = ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y;
+                ymax = ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y;
             }
             
             i++;
@@ -7837,7 +7953,7 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         {
             if (obj->mtx.m[1][1] >= 0.0f)
             {
-                if (((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y >= ymid)
+                if (((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y >= ymid)
                 {
                     if (adjust_height)
                     {
@@ -7857,7 +7973,7 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
                     chance = 90;
                 }
             }
-            else if ((ymid ^ 0) >= ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y)
+            else if ((ymid ^ 0) >= ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y)
             {
                 if (adjust_height)
                 {
@@ -7886,10 +8002,10 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         {
             if (((s32) (chrObjRandomGetNext() % 100)) < chance)
             {
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->r = 0;
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->g = 0;
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->b = 0;
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->a = 255;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->r = 0;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->g = 0;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->b = 0;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->a = 255;
             }
             else
 #ifdef VERSION_EU
@@ -7898,17 +8014,17 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
             if ((explosiontype * 2) == EXPLOSION_MEDIUM)
 #endif
             {
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->a = 0;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->a = 0;
             }
             
-            ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y = (((f32) (((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y - ymin)) * yscale) + ((f32) ymin);
-            ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.x += (chrObjRandomGetNext() % 80) - 40;
-            ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y += (chrObjRandomGetNext() % 80) - 40;
-            ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.z += (chrObjRandomGetNext() % 80) - 40;
+            ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y = (((f32) (((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y - ymin)) * yscale) + ((f32) ymin);
+            ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.x += (chrObjRandomGetNext() % 80) - 40;
+            ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y += (chrObjRandomGetNext() % 80) - 40;
+            ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.z += (chrObjRandomGetNext() % 80) - 40;
                 
-            if (((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y < ymin)
+            if (((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y < ymin)
             {
-                ((Vertex *) (((u8 *) (*vtxslot)) + offset))->coord.y = ymin;
+                ((Vertex *) (((u8 *) PORT_N64PTR(Vertex, *vtxslot)) + offset))->coord.y = ymin;
             }
 
             i++;
@@ -9679,7 +9795,12 @@ void objHit(ShotData *shotdata, BulletHit *hit)
             }
             else
             {
+#ifdef PORT
+                /* D434: raw byte 0 of the PORT image_entry is dataoffset's low byte, not the hit type. */
+                impact_sounds = g_HitTypeSounds[g_Textures[texturenum].hitTexture];
+#else
                 impact_sounds = g_HitTypeSounds[((u8 *)&g_Textures[texturenum])[0] & 0x0f];
+#endif
             }
 
             thing2_index = randomGetNext() % impact_sounds->thing2_len;
@@ -10373,6 +10494,17 @@ s32 ammo_collected_from_weapon(WeaponObjRecord *weapon)
         case AMMO_DARTS:        qty =  4; break;
         case AMMO_GRENADEROUND: qty =  3; break;
     }
+#ifdef PORT
+    /* M4 Rule-2 (D992): a mod's per-ammo-type pickup override (inert when not
+     * set; the Original N64 preset forces it off). Replaces the vanilla switch
+     * value; the solo multiplier below still applies. */
+    {
+        extern s32 rommodAmmoPickupOverride(s32 ammotype);
+        s32 ovr = rommodAmmoPickupOverride(ammotype);
+        if (ovr >= 0)
+            qty = ovr;
+    }
+#endif
 
     if (qty > 1 && getPlayerCount() == 1)
     {
@@ -10388,6 +10520,14 @@ void generate_language_specific_text_for_weapon(u8 *finalstring, ITEM_IDS itemty
     u32 morethan2players;
 
     morethan2players = FALSE;
+
+#ifdef AVOID_UB
+    /* D496: with 3+ players the non-JP path below never writes finalstring
+     * before strcat'ing onto it, and the caller's buffer is an uninitialised
+     * stack array, so leftover stack bytes were drawn as the pickup message
+     * (garbled, oversized weapon-pickup text in 3P/4P split-screen). */
+    finalstring[0] = '\0';
+#endif
 
     if (j_text_trigger != 0)
     {
@@ -12178,6 +12318,9 @@ void chrRenderHeldWeapon(void *renderContext, GUNHAND hand, Gfx **gdl)
 
                 chrModel = chr->model;
                 prop->flags |= PROPFLAG_ONSCREEN;
+#ifdef PORT
+                portPropSetGameplayOnScreen(prop, portPropGameplayOnScreen(chr->prop)); /* D466: held weapon follows its chr */
+#endif
 
                 renderData.basemtx = modelFindNodeMtx(chrModel, heldModel->attachedto_objinst, 0);
 
@@ -12769,6 +12912,20 @@ s32 sub_GAME_7F053894(coord3d *pos, f32 low, f32 high)
             shortest_distance = distance;
         }
     }
+#ifdef PORT
+    /* D202/M-71 diag: every positional-SFX volume computation funnels here.
+     * Log the hit pos, nearest player pos, distance and resulting vol so a
+     * "loud impact that N64 plays silent" can be told apart as wrong-HIT vs
+     * wrong-DISTANCE. Remove with probe set. */
+    if (GE_ENVFLAG("GE_AUDIOTRACE")) {
+        geTracePrintf("audiotrace.log",
+            "[DISTVOL] pos=(%.0f,%.0f,%.0f) player=(%.0f,%.0f,%.0f) dist=%.1f vol=%d\n",
+            (double)pos->x, (double)pos->y, (double)pos->z,
+            (double)prop->pos.x, (double)prop->pos.y, (double)prop->pos.z,
+            (double)shortest_distance,
+            (int)sub_GAME_7F0537B8(shortest_distance, low, high));
+    }
+#endif
     return sub_GAME_7F0537B8(shortest_distance, low, high);
 }
 
@@ -12835,8 +12992,53 @@ void sub_GAME_7F053A3C(DoorRecord* arg0)
 }
 
 
+#ifdef PORT
+/* D202/M-65 diag (temporary): the two door slots are the ONLY handles on a
+ * door's looping SFX. doorPlayOpenSound0/1 adopt a slot only when it is
+ * NULL; if both are already occupied the loop starts with pendingState ==
+ * NULL, nothing holds its state, and nothing can ever sndDeactivate it --
+ * it retriggers until level exit. This probe prints the slot state at both
+ * ends of that contract (owner selection, and the stop path), so an
+ * orphaned loop is visible as an "ORPHAN" line with no later stop.
+ * Remove once root-caused. */
+void doorSndProbe(const char *where, DoorRecord *door, void *pendingState)
+{
+    static FILE *fd = NULL;
+    if (!GE_ENVFLAG("GE_AUDIOTRACE"))
+        return;
+    if (!fd) {
+        fd = fopen("audiotrace.log", "a");
+        if (fd) {
+            setvbuf(fd, NULL, _IONBF, 0);
+            /* D202/M-65: doors are carved from setup data; if the 64-bit
+             * DoorRecord is larger than the per-object stride the allocator
+             * uses, door N's sound slots land inside door N+1 and every
+             * looping SFX loses its owner. Print the size once so it can be
+             * compared against the observed record spacing. */
+            fprintf(fd, "[DOORSND] sizeof(DoorRecord)=0x%X openSoundState@0x%X closeSoundState@0x%X\n",
+                    (unsigned)sizeof(DoorRecord),
+                    (unsigned)((char *)&door->openSoundState - (char *)door),
+                    (unsigned)((char *)&door->closeSoundState - (char *)door));
+        }
+    }
+    if (!fd)
+        return;
+    fprintf(fd, "[DOORSND] %-14s door=%p openSlot=%p(play=%d) closeSlot=%p(play=%d) sound=%d %s\n",
+            where, (void *)door,
+            (void *)door->openSoundState,
+            door->openSoundState ? (int)sndGetPlayingState(door->openSoundState) : -1,
+            (void *)door->closeSoundState,
+            door->closeSoundState ? (int)sndGetPlayingState(door->closeSoundState) : -1,
+            (int)door->doorOpenSound,
+            pendingState ? "owned" : "ORPHAN-both-slots-busy");
+}
+#endif
+
 void door7F053B10(DoorRecord *door) //#MATCH
 {
+#ifdef PORT
+    doorSndProbe("stop-sounds", door, (void *)1);
+#endif
     if (door->openSoundState && sndGetPlayingState(door->openSoundState))
     {
         sndDeactivate(door->openSoundState);
@@ -12865,6 +13067,10 @@ void doorPlayOpenSound0(DoorRecord *door) {
     {
         pendingState = &door->closeSoundState;
     }
+
+#ifdef PORT
+    doorSndProbe("open0", door, (void *)pendingState); /* D202/M-65 diag */
+#endif
 
     switch (door->doorOpenSound)
     {
@@ -12994,6 +13200,10 @@ void doorPlayOpenSound1(DoorRecord *door) {
     {
         pendingState = &door->closeSoundState;
     }
+
+#ifdef PORT
+    doorSndProbe("open1", door, (void *)pendingState); /* D202/M-65 diag */
+#endif
 
     switch (door->doorOpenSound)
     {
@@ -13430,6 +13640,33 @@ f32 chrobjFogVisRangeRelated(PropRecord *prop, f32 size)
     if ((nfd != NULL) && (nfd->MaxObfuscationRange < prop->zDepth))
     {
         temp_f12 = getPlayer_c_lodscalez();
+#ifdef PORT
+        /* D222/D218 follow-up: c_lodscalez now correctly grows with
+         * Video.FovScale (D222, so the screen-edge frustum-cull planes that
+         * share it stay consistent with what's actually rendered) -- but
+         * this fog-visibility-fade cutoff was an unintended second consumer
+         * of that same value, so guards/props started fading/disappearing
+         * SOONER at wide FOV than before D222, not farther. Counteract with
+         * the same portDrawDistanceMultiplier() this "how far can you see"
+         * question is already opted into via Video.DrawDistanceAutoFov
+         * (default on) -- divides back out D222's FOV-driven growth and, at
+         * an explicit Video.DrawDistance, extends visibility further still.
+         * Identity whenever the multiplier is 1.0 (both defaults). */
+        {
+            extern f32 portDrawDistanceMultiplier(void);
+            temp_f12 /= portDrawDistanceMultiplier();
+        }
+        /* D953: the FOV half of the above stopped holding when
+         * Video.DrawDistanceAutoFov became a legacy option (off): the
+         * multiplier is now the flat Video.DrawDistance, so at FovScale 150
+         * guards and props faded at x0.58 the distance of the default FOV,
+         * a view-depth test that swept over off-axis props while turning.
+         * Rescale c_lodscalez to the game's own fovy (identity at defaults). */
+        {
+            extern f32 portLodScaleOwnFov(void);
+            temp_f12 *= portLodScaleOwnFov();
+        }
+#endif
         temp_f12 = ((((prop->zDepth - nfd->MaxObfuscationRange) * 100.0f) / size) + nfd->MaxObfuscationRange) * temp_f12;
 
         if (nfd->MaxVisRange <= temp_f12)
@@ -13470,6 +13707,16 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
         if (sp20 > ptr->z)
         {
             f32 scalez = getPlayer_c_lodscalez();
+#ifdef PORT
+            /* D222/D218 follow-up -- see chrobjFogVisRangeRelated above,
+             * same fix for this sibling visibility test (D953 too). */
+            {
+                extern f32 portDrawDistanceMultiplier(void);
+                extern f32 portLodScaleOwnFov(void);
+                scalez /= portDrawDistanceMultiplier();
+                scalez *= portLodScaleOwnFov();
+            }
+#endif
             sp20 = ((sp20 - ptr->z) * 100 / arg1 + ptr->z) * scalez;
 
             if (sp20 >= ptr->y)
@@ -13481,6 +13728,60 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
 
     return result;
 }
+
+
+#ifdef PORT
+/* D466: sub_GAME_7F054C58 at the authored draw distance -- i.e. WITHOUT the
+ * D222/D218 `/ portDrawDistanceMultiplier()` division (multiplier treated as
+ * 1), which exists only to widen the RENDER range. */
+static bool portSub7F054C58Gameplay(coord3d *coord, f32 arg1)
+{
+    bool result = TRUE;
+    coord3d *ptr = (coord3d*)fogGetNearFogValuesP();
+    coord3d tmp;
+    f32 sp20;
+
+    if (ptr != NULL)
+    {
+        coord3d *campos = bondviewGetCurrentPlayersPosition();
+        Mtxf *mtx = camGetWorldToScreenMtxf();
+
+        tmp.x = coord->x - campos->x;
+        tmp.y = coord->y - campos->y;
+        tmp.z = coord->z - campos->z;
+
+        sp20 = tmp.f[0] * mtx->m[0][0] + tmp.f[1] * mtx->m[0][1] + tmp.f[2] * mtx->m[0][2];
+
+        if (sp20 > ptr->z)
+        {
+            f32 scalez = getPlayer_c_lodscalez();
+            /* D565: c_lodscalez is tan(fovy/2)-proportional and is built from
+             * the RENDERED fovy (D222 frCullFovY: FovScale / stretch-era
+             * widescreen boost), so a wider player FOV made far fogged
+             * positions drop out of AI awareness sooner. Rescale to the
+             * game's own fovy (zoom kept); identity at the defaults. */
+            {
+                extern f32 portFovYScaleFactor(void);
+                f32 k = portFovYScaleFactor();
+                if (k != 1.0f && g_CurrentPlayer->c_perspfovy > 0.0f) {
+                    f32 eff = g_CurrentPlayer->c_perspfovy;
+                    f32 own = eff / k;
+                    scalez *= (sinf(mDegToHalfRad(own)) / cosf(mDegToHalfRad(own)))
+                            / (sinf(mDegToHalfRad(eff)) / cosf(mDegToHalfRad(eff)));
+                }
+            }
+            sp20 = ((sp20 - ptr->z) * 100 / arg1 + ptr->z) * scalez;
+
+            if (sp20 >= ptr->y)
+            {
+                result = FALSE;
+            }
+        }
+    }
+
+    return result;
+}
+#endif
 
 
 /**
@@ -13501,7 +13802,15 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
 
     while (roomnum >= 0)
     {
+#ifdef PORT
+        /* D916: chrs and players ask the portal walk on an XBLA stage (Dab
+         * func0f08e8ac); objects keep the drawn set. Identity off the stage. */
+        extern u8 portBgRoomWalkSeen(s32 roomID);
+        if (((prop->type == PROP_TYPE_CHR || prop->type == PROP_TYPE_VIEWER)
+                ? portBgRoomWalkSeen(roomnum) : getROOMID_isRendered(roomnum)) != 0)
+#else
         if (getROOMID_isRendered(roomnum) != 0)
+#endif
         {
             if (fogPositionIsVisibleThroughFog(pos, arg2) && (!arg3 || sub_GAME_7F054C58(pos, arg2)))
             {
@@ -13535,6 +13844,39 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
         roomnum = *rooms;
         result = FALSE;
     }
+
+#ifdef PORT
+    /* D466 (#125): record whether this position would ALSO be "on screen" at
+     * the level's authored draw distance (authored room set + authored fog,
+     * multiplier treated as 1). `result` (extended) keeps deciding what is
+     * drawn; callers that set gameplay state (chr.c, below) read the verdict.
+     * Gameplay-visible is always a subset of result. */
+    {
+        int gameplayVisible = 1;
+        if (portD466Active()) {
+            gameplayVisible = 0;
+            if (result) {
+                s32 *rp;
+                for (rp = room_ids; *rp >= 0; rp++) {
+                    if (portRoomGameplayVisible(*rp)) {
+                        gameplayVisible = portFogPositionVisibleGameplay(pos->f, arg2)
+                            && (!arg3 || portSub7F054C58Gameplay(pos, arg2));
+                        /* D468: AI awareness stays inside the cartridge-widest
+                         * view (16:9 at the game's FOV) under ultrawide or a
+                         * raised FovScale: a centred sub-box of the screen. */
+                        if (gameplayVisible && portD468ClampActive()) {
+                            bbox2d faithful = g_CurrentPlayer->screensize;
+                            portD468ShrinkBox(&faithful.min.x);
+                            gameplayVisible = camIsPosInScreenBox(pos, arg2, &faithful);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        portD466SetLastPosVerdict(gameplayVisible);
+    }
+#endif
 
     return result;
 }
@@ -14110,8 +14452,22 @@ TICKOP propdoorInteract(PropRecord* doorprop)
 
     if (sp28 != 0)
     {
+#ifdef GE_ONLINE
+        /* D1075 H7(a): in a co-op stage the host is the only authority for doors.
+         * The client's own USE is sent to the host (NET_MSG_DOOR_USE) instead of
+         * toggling its copy; on the host the remote seat's use is skipped here
+         * because it arrives as that request (so it is not applied twice). The
+         * host's own seat, and everything outside a co-op stage, runs the retail
+         * toggle below (the #else arm is the retail text). */
+        if (!netCoopDoorUseRoute(doorprop))
+        {
+            doorsChooseSwingDirection(playerprop, door);
+            doorActivateWrapper(doorprop);
+        }
+#else
         doorsChooseSwingDirection(playerprop, door);
         doorActivateWrapper(doorprop);
+#endif
     }
     else if ((door->openstate == DOORSTATE_STATIONARY) && (door->openPosition < 0.5f))
     {

@@ -16,12 +16,6 @@
 cmake_minimum_required(VERSION 3.16)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 
-# iOS is APPLE too, so every APPLE branch below has to know the difference.
-# Configure with -DCMAKE_SYSTEM_NAME=iOS (see docs/ios/).
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  set(TARGET_IOS TRUE)
-endif()
-
 # The decomp uses the `#define inherits struct` pattern (47x in
 # src/bondtypes.h): a nested `struct Base;` inside a derived struct. GCC
 # treats this as embedding the full base struct (correct layout, matches the
@@ -30,12 +24,27 @@ endif()
 # (GCC does hard-error on the one struct that declares a member with the same
 # name as an inherited one — CCTVRecord's `pad` — see docs/internals.md.)
 # An explicit -DCMAKE_C_COMPILER=... always wins.
-if(NOT DEFINED CMAKE_C_COMPILER AND NOT TARGET_IOS)
-  find_program(_GE007_GCC NAMES gcc)
+if(NOT DEFINED CMAKE_C_COMPILER)
+  if(CMAKE_HOST_APPLE)
+    # Homebrew installs real GNU GCC with a version suffix; /usr/bin/gcc is
+    # Apple Clang and does not support the Plan 9 struct extensions required
+    # by the decomp's `inherits` pattern.
+    find_program(_GE007_GCC
+      NAMES gcc-16 gcc-15 gcc-14 gcc-13 gcc-12 gcc-11 gcc)
+  else()
+    find_program(_GE007_GCC NAMES gcc)
+  endif()
   if(_GE007_GCC)
     set(CMAKE_C_COMPILER "${_GE007_GCC}" CACHE FILEPATH "C compiler" FORCE)
     get_filename_component(_GE007_GCC_DIR "${_GE007_GCC}" DIRECTORY)
-    find_program(_GE007_GXX NAMES g++ PATHS "${_GE007_GCC_DIR}" NO_DEFAULT_PATH)
+    if(CMAKE_HOST_APPLE)
+      find_program(_GE007_GXX
+        NAMES g++-16 g++-15 g++-14 g++-13 g++-12 g++-11 g++
+        PATHS "${_GE007_GCC_DIR}" NO_DEFAULT_PATH)
+    else()
+      find_program(_GE007_GXX NAMES g++
+        PATHS "${_GE007_GCC_DIR}" NO_DEFAULT_PATH)
+    endif()
     if(_GE007_GXX)
       set(CMAKE_CXX_COMPILER "${_GE007_GXX}" CACHE FILEPATH "CXX compiler" FORCE)
     endif()
@@ -43,28 +52,47 @@ if(NOT DEFINED CMAKE_C_COMPILER AND NOT TARGET_IOS)
 endif()
 
 if(APPLE)
-  # Darwin's <string.h> defines strcpy and friends as fortified macros
-  # (__builtin___strcpy_chk). src/str.h then redeclares them as functions and
-  # the macro expansion fails to parse. The decomp provides its own
-  # implementations anyway, so the fortified wrappers have nothing to add.
-  add_compile_definitions(_FORTIFY_SOURCE=0)
-endif()
-
-if(TARGET_IOS)
-  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "" FORCE)
-  endif()
-elseif(APPLE)
+  # CMAKE_OSX_ARCHITECTURES is normally EMPTY here (the build targets the host
+  # arch), so an arm64 Mac used to fall into the 10.13 (Intel) floor and ld
+  # warned that the brew-gcc aarch64 runtime libs and the generated .s objects
+  # carry a newer floor than the linked one. D609 (macos branch): also consult
+  # the host machine when no explicit -arch list was requested. CMake's own
+  # CMAKE_HOST_SYSTEM_PROCESSOR is EMPTY on macOS (its `uname -p` probe
+  # returns "unknown" there - same class as D515's stripped-env arch probe),
+  # so ask `uname -m` directly. 11.0 is Big Sur, the first arm64 release.
   if(CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "" FORCE)
-  else()
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
+    set(_GE007_OSX_FLOOR "11.0")
+  elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "")
+    # No /bin/uname on macOS, and CMake's execute_process looks the name up in
+    # PATH - so pass the bare name.
+    execute_process(COMMAND uname -m OUTPUT_VARIABLE _GE007_UNAME_M
+                    RESULT_VARIABLE _GE007_UMRC)
+    if(_GE007_UMRC EQUAL 0)
+      string(STRIP "${_GE007_UNAME_M}" _GE007_UNAME_M)
+      if(_GE007_UNAME_M MATCHES "^(aarch64|arm64)")
+        set(_GE007_OSX_FLOOR "11.0")
+      else()
+        set(_GE007_OSX_FLOOR "10.13")
+      endif()
+    endif()
   endif()
+  if(NOT DEFINED _GE007_OSX_FLOOR)
+    set(_GE007_OSX_FLOOR "10.13")
+  endif()
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "${_GE007_OSX_FLOOR}" CACHE STRING "" FORCE)
+  unset(_GE007_OSX_FLOOR)
+  message(STATUS "macOS deployment target floor: ${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
 
 # ASM is needed for the generated absolute ROM asset symbols
 # (port/src/romassets_<region>.s, see scripts/gen_romassets.py).
 project(ge007 C CXX ASM)
+
+# Debug gate: validate every u32 -> host-pointer conversion against the regions
+# the port actually maps, and report offenders at the conversion site with a
+# backtrace. Off by default (zero cost); enable with -DPORT_ADDR_STRICT=ON.
+# Catches the MACOS-SFX-BOUND through MACOS-TEXALIGN truncated/never-rebased-pointer family early.
+option(PORT_ADDR_STRICT "Validate N64->host address conversions at runtime" OFF)
 
 include(TargetArch)
 include(FindPkgConfig)
@@ -104,27 +132,30 @@ set(ROMID "ntsc-final" CACHE STRING "ROM id: ntsc-final (US), pal-final (EU), jp
 # Target arch / platform
 # ----------------------------------------------------------------------------
 target_architecture(TARGET_ARCH)
-if(NOT TARGET_ARCH AND CMAKE_OSX_ARCHITECTURES)
-  # target_architecture() compiles a probe and reads its preprocessor output,
-  # which comes back empty for the iOS cross-compile. The binary was named
-  # "ge007." because of it.
-  set(TARGET_ARCH "${CMAKE_OSX_ARCHITECTURES}")
-endif()
-# Decide 64-bitness from the pointer size, not from the arch string. The
-# string was empty on iOS, so PLATFORM_64BIT went undefined and the game code
-# took its 32-bit paths on a 64-bit target: that is what left the ANIM_DATA_*
-# symbols undefined at link (assets/animationtable_data.h).
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(TARGET_ARCH MATCHES "64")
   set(TARGET_IS_64BIT TRUE)
 else()
   set(TARGET_IS_64BIT FALSE)
 endif()
-message(STATUS "Target arch: ${TARGET_ARCH} (64bit=${TARGET_IS_64BIT}, pointer=${CMAKE_SIZEOF_VOID_P})")
+message(STATUS "Target arch: ${TARGET_ARCH} (64bit=${TARGET_IS_64BIT})")
+
+# Host base of the N64 address window (port/include/portaddr.h, D607). Must be
+# set BEFORE add_definitions below, and AFTER target_architecture(): D609 showed
+# CMAKE_SYSTEM_PROCESSOR/CMAKE_HOST_SYSTEM_PROCESSOR are EMPTY on macOS, so the
+# gate uses TARGET_ARCH (the D609 pagezero gate uses the same test).
+# 0 on Windows/Linux; 16 TiB on arm64 macOS (overridable with
+# -DPORT_ADDR_BASE=... for tooling, e.g. an ASan build whose shadow region
+# overlaps 16 TiB). Fed to the compiler (-DPORT_ADDR_BASE) and to
+# scripts/gen_macho_syms.py --base for the romassets absolute symbols, so the
+# cart pairing (romdata.c CART_HOST vs romassets_*.s values) agrees.
+if(APPLE AND TARGET_ARCH MATCHES "^aarch64$")
+  set(PORT_ADDR_BASE 0x100000000000 CACHE STRING "Host base of the N64 address window (arm64 macOS)")
+else()
+  set(PORT_ADDR_BASE 0x0 CACHE STRING "Host base of the N64 address window")
+endif()
 
 if(WIN32)
   set(TARGET_OS "windows")
-elseif(TARGET_IOS)
-  set(TARGET_OS "ios")
 elseif(APPLE)
   set(TARGET_OS "osx")
 elseif(UNIX)
@@ -167,44 +198,39 @@ else()
   message(FATAL_ERROR "Unknown ROMID: ${ROMID}")
 endif()
 
-# git hash for version info
-execute_process(COMMAND git rev-parse --short HEAD
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-  OUTPUT_VARIABLE VERSION_HASH OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET)
-if(NOT VERSION_HASH)
-  set(VERSION_HASH "unknown")
+# git hash for version info. D1150: a box whose build shell has no `git` (or a tree
+# exported without .git) used to land on "unknown" silently, producing a loadable release
+# artifact that cannot say what it was built from. Two changes: GE_BUILD_HASH is an explicit
+# provenance override for exactly that case (-DGE_BUILD_HASH=<sha> or the env var), and the
+# fallback is now loud.
+if(DEFINED GE_BUILD_HASH AND NOT "${GE_BUILD_HASH}" STREQUAL "")
+  set(VERSION_HASH "${GE_BUILD_HASH}")
+elseif(DEFINED ENV{GE_BUILD_HASH} AND NOT "$ENV{GE_BUILD_HASH}" STREQUAL "")
+  set(VERSION_HASH "$ENV{GE_BUILD_HASH}")
+else()
+  execute_process(COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE VERSION_HASH OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
 endif()
+if(NOT VERSION_HASH)
+  # Loud, but not fatal: an intentionally unstamped build must be a deliberate act, so the
+  # override exists and this line names it. The release artifact gate rejects an unknown
+  # stamp by design (D1153 identity tier), so this configure-time line is a warning to the
+  # builder, not the gate.
+  set(VERSION_HASH "unknown")
+  message(WARNING "VERSION: no git provenance available (no git on PATH, or not a git checkout) - this artifact will stamp 'unknown'. For a release artifact build from a git checkout, or pass -DGE_BUILD_HASH=<sha> / GE_BUILD_HASH=<sha> deliberately (D1150).")
+endif()
+
+# Provenance, printed by --version and at startup (port/src/main.c): a build
+# keeps pointing at this repository no matter who compiles or renames it.
+set(VERSION_CODENAME "larkspur")
+set(GE007_VERSION "0.7.0")   # bump on every release
+set(ORIGIN_URL "https://github.com/jkdansereau/goldeneye-pc-port")
+
 configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/versioninfo.h.in"
   "${CMAKE_BINARY_DIR}/port/include/versioninfo.h" @ONLY)
-
-# Under the Xcode generator CMAKE_OSX_SYSROOT is the SDK *name* ("iphoneos"),
-# not a path, so every "${CMAKE_OSX_SYSROOT}/usr/include/..." below silently
-# misses and falls through to a guess. Resolve it to a real path once. This is
-# what made the libc++ include land nowhere for three CI runs.
-set(PORT_APPLE_SDK "")
-if(APPLE)
-  if(IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
-    set(PORT_APPLE_SDK "${CMAKE_OSX_SYSROOT}")
-  elseif(CMAKE_OSX_SYSROOT)
-    execute_process(
-      COMMAND xcrun --sdk "${CMAKE_OSX_SYSROOT}" --show-sdk-path
-      OUTPUT_VARIABLE PORT_APPLE_SDK OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-  endif()
-  if(NOT IS_DIRECTORY "${PORT_APPLE_SDK}")
-    execute_process(
-      COMMAND xcrun --show-sdk-path
-      OUTPUT_VARIABLE PORT_APPLE_SDK OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-  endif()
-  if(IS_DIRECTORY "${PORT_APPLE_SDK}")
-    message(STATUS "Apple SDK: ${PORT_APPLE_SDK}")
-  else()
-    message(FATAL_ERROR
-      "Cannot resolve an Apple SDK path from CMAKE_OSX_SYSROOT="
-      "'${CMAKE_OSX_SYSROOT}'; xcrun --show-sdk-path found nothing either")
-  endif()
-endif()
 
 # Host <string.h> path for port/shim/string.h. The N64 include/string.h
 # declares strlen/strchr with `const unsigned char *`, which conflicts with
@@ -214,37 +240,18 @@ endif()
 # the toolchain include dir from the compiler location (MinGW/MSYS2 layout:
 # bin/../include) and generate an absolute-path include.
 get_filename_component(_PORT_GCC_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
-# Resolve a host C-library header that a port/shim/ header includes by
-# absolute path. The obvious derivation (compiler dir + ../include) breaks in
-# two real cases: Apple keeps these in the SDK rather than beside the compiler,
-# and a ccache shim puts the compiler somewhere unrelated. Prefer the SDK on
-# Apple, then the compiler-relative guess, then a plain search.
-function(port_host_header outvar header what)
-  set(_p "")
-  if(PORT_APPLE_SDK AND EXISTS "${PORT_APPLE_SDK}/usr/include/${header}")
-    set(_p "${PORT_APPLE_SDK}/usr/include/${header}")
+if(APPLE)
+  execute_process(
+    COMMAND xcrun --show-sdk-path
+    OUTPUT_VARIABLE _PORT_MACOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT _PORT_MACOS_SDK)
+    message(FATAL_ERROR "Cannot locate the macOS SDK; install the Xcode Command Line Tools")
   endif()
-  if(NOT _p)
-    get_filename_component(_g "${_PORT_GCC_DIR}/../include/${header}" ABSOLUTE)
-    if(EXISTS "${_g}")
-      set(_p "${_g}")
-    endif()
-  endif()
-  if(NOT _p)
-    unset(_d CACHE)
-    find_path(_d "${header}" PATHS /usr/include /usr/local/include NO_DEFAULT_PATH)
-    if(_d)
-      set(_p "${_d}/${header}")
-    endif()
-  endif()
-  if(NOT _p)
-    message(FATAL_ERROR "Cannot locate the host ${header} needed by ${what}")
-  endif()
-  message(STATUS "Host ${header}: ${_p}")
-  set(${outvar} "${_p}" PARENT_SCOPE)
-endfunction()
-
-port_host_header(PORT_HOST_STRING_H string.h "port/shim/string.h")
+  set(PORT_HOST_STRING_H "${_PORT_MACOS_SDK}/usr/include/string.h")
+else()
+  get_filename_component(PORT_HOST_STRING_H "${_PORT_GCC_DIR}/../include/string.h" ABSOLUTE)
+endif()
 configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/hoststring.h.in"
   "${CMAKE_BINARY_DIR}/port/include/hoststring.h" @ONLY)
@@ -253,7 +260,11 @@ configure_file(
 # the include path and shadows the system header; libstdc++'s <thread>/gthr
 # headers in the fast3d C++ TUs need the real <sched.h> (cpu_set_t,
 # sched_yield). Both MinGW and Linux keep <sched.h> at bin/../include.
-port_host_header(PORT_HOST_SCHED_H sched.h "port/shim/sched.h")
+if(APPLE)
+  set(PORT_HOST_SCHED_H "${_PORT_MACOS_SDK}/usr/include/sched.h")
+else()
+  get_filename_component(PORT_HOST_SCHED_H "${_PORT_GCC_DIR}/../include/sched.h" ABSOLUTE)
+endif()
 configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/hostsched.h.in"
   "${CMAKE_BINARY_DIR}/port/include/hostsched.h" @ONLY)
@@ -263,7 +274,11 @@ configure_file(
 # one C++ TU (fast3d): MinGW's own sec_api/stdlib_s.h does `#include
 # <stdlib.h>`, which resolves to the N64 header via -I. The shim routes C++
 # TUs to the host header by absolute path (same trick as hoststring.h).
-port_host_header(PORT_HOST_STDLIB_H stdlib.h "port/shim/stdlib.h")
+if(APPLE)
+  set(PORT_HOST_STDLIB_H "${_PORT_MACOS_SDK}/usr/include/stdlib.h")
+else()
+  get_filename_component(PORT_HOST_STDLIB_H "${_PORT_GCC_DIR}/../include/stdlib.h" ABSOLUTE)
+endif()
 configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/hoststdlib.h.in"
   "${CMAKE_BINARY_DIR}/port/include/hoststdlib.h" @ONLY)
@@ -285,52 +300,6 @@ configure_file(
   "${CMAKE_SOURCE_DIR}/port/include/hoststddef.h.in"
   "${CMAKE_BINARY_DIR}/port/include/hoststddef.h" @ONLY)
 
-# Host <math.h> and <limits.h> for port/shim/math.h and port/shim/limits.h.
-# Only the C++ TUs need these: libc++'s <cmath>/<climits> include <math.h>/
-# <limits.h> and then assert they got libc++'s own wrapper, so resolving to
-# the decomp's N64 header is a hard error. C TUs keep the decomp's headers.
-port_host_header(PORT_HOST_MATH_H math.h "port/shim/math.h")
-configure_file(
-  "${CMAKE_SOURCE_DIR}/port/include/hostmath.h.in"
-  "${CMAKE_BINARY_DIR}/port/include/hostmath.h" @ONLY)
-port_host_header(PORT_HOST_LIMITS_H limits.h "port/shim/limits.h")
-configure_file(
-  "${CMAKE_SOURCE_DIR}/port/include/hostlimits.h.in"
-  "${CMAKE_BINARY_DIR}/port/include/hostlimits.h" @ONLY)
-
-# ----------------------------------------------------------------------------
-# Vendored dependencies (iOS)
-# ----------------------------------------------------------------------------
-# This has to run BEFORE any add_definitions/add_compile_options/
-# include_directories below. CMake directory properties are inherited by every
-# subdirectory added afterwards, and FetchContent adds one. The decomp puts its
-# own limits.h, string.h, stdlib.h and math.h on the include path, so a
-# dependency compiled with our -I list resolves the SDK's <limits.h> to the N64
-# stub -- which is how SDL2's UIKit code came to fail on LONG_MAX from
-# Foundation's NSObjCRuntime.h.
-if(TARGET_IOS)
-  # No system SDL2 on an iOS SDK, so build it. SDL2 supports iOS upstream and
-  # brings its own UIKit app shell, which is what provides main() there.
-  include(FetchContent)
-  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-  set(SDL_STATIC ON CACHE BOOL "" FORCE)
-  set(SDL_TEST OFF CACHE BOOL "" FORCE)
-  FetchContent_Declare(SDL2
-    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG release-2.30.9
-    GIT_SHALLOW TRUE)
-  FetchContent_MakeAvailable(SDL2)
-
-  # zlib likewise. The port needs real inflate for decompressdata
-  # (port/src/rzdecomp.c).
-  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  FetchContent_Declare(ZLIBSRC
-    GIT_REPOSITORY https://github.com/madler/zlib.git
-    GIT_TAG v1.3.1
-    GIT_SHALLOW TRUE)
-  FetchContent_MakeAvailable(ZLIBSRC)
-endif()
-
 # ----------------------------------------------------------------------------
 # Compiler definitions & flags
 # ----------------------------------------------------------------------------
@@ -339,8 +308,33 @@ add_definitions(
   -D_LANGUAGE_C=1
   -DAVOID_UB=1
   -DPAL=${VERSION_IS_PAL}
+  -DPORT_ADDR_BASE=${PORT_ADDR_BASE}
   ${REGION_DEFS}
 )
+if(PORT_ADDR_STRICT)
+  add_definitions(-DPORT_ADDR_STRICT=1)
+  message(STATUS "PORT_ADDR_STRICT enabled: N64->host conversions are validated at runtime")
+endif()
+# D1055: co-op netplay layer (phase P0). Default OFF: the faithful build
+# compiles nothing from port/src/net/ or port/external/enet/ and references
+# no net symbol (the GE_NETPROBE hook in port/src/main.c is #ifdef'd, and
+# port/src/net/ is excluded from the port glob below). Enable with
+# -DGE_ONLINE=ON or GE_ONLINE=1 in the environment (the GE_HIGHARENA_BASE
+# env pattern — build-pc.sh only passes ROMID to cmake).
+option(GE_ONLINE "Compile the co-op netplay layer (ENet; port/src/net)" OFF)
+# NOTE: the environment value must be read through the quoted $ENV{} form --
+# the unquoted ENV{} operand of if() is not expanded by CMake 4.x (verified
+# 2026-10-20 against cmake 4.4.2: STREQUAL/MATCHES compared against the
+# literal text). DEFINED ENV{} is the exception (still special-cased).
+if(NOT GE_ONLINE AND DEFINED ENV{GE_ONLINE})
+  if("$ENV{GE_ONLINE}" MATCHES "^(1|on|ON|yes|YES|true|TRUE)$")
+    set(GE_ONLINE ON)
+  endif()
+endif()
+if(GE_ONLINE)
+  add_definitions(-DGE_ONLINE=1)
+  message(STATUS "GE_ONLINE enabled: compiling the netplay layer (port/src/net + ENet v1.3.17)")
+endif()
 if(TARGET_IS_64BIT)
   add_definitions(-DPLATFORM_64BIT=1)
 endif()
@@ -364,7 +358,9 @@ add_compile_options(
 # runs the same way; the genuinely understood cases are still fixed properly
 # under #ifdef PORT (D189). A hardened Linux build would need the whole class
 # swept first — tracked in docs/dev/findings.md.
-add_compile_options(-fno-stack-protector)
+if(NOT GE_STACK_PROTECTOR_ALL)
+  add_compile_options(-fno-stack-protector)
+endif()
 # Keep frame pointers: dbghelp's StackWalk64 (crash handler + thread dumps)
 # cannot read DWARF unwind info on MinGW, so the EBP chain is the only way to
 # get a real backtrace of a hung/crashed game thread.
@@ -414,26 +410,17 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>)
 # automatic base-pointer conversion the idiom relies on). C only — the decomp
 # is C; fast3d C++ does not use `inherits`.
 if(NOT MINGW)
-  if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-    # Clang has no -fplan9-extensions. -fms-extensions gives the unnamed
-    # tagged member and field promotion, but not Plan 9's automatic
-    # base-pointer conversion, so passing an ObjectRecord* where a
-    # PropRecord* is wanted becomes an error. The embedded base is always the
-    # first member, so the pointer value is already correct and only the type
-    # check objects; downgrade it. Verified to produce byte-identical
-    # behaviour to GCC's -fplan9-extensions.
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fms-extensions>)
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types>)
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-microsoft-anon-tag>)
-  else()
-  add_compile_options($<$<COMPILE_LANGUAGE:C>:-fplan9-extensions>)
-  # GCC 14 promoted several long-standing C leniencies to hard errors
-  # (int<->pointer for a known prototype, incompatible-pointer arg types,
-  # implicit int/function). The WIP decomp still trips these (e.g.
-  # append_text_picked_up's vestigial u8* params in propobj.c). -fpermissive
-  # downgrades them to warnings — the C counterpart of the -Wno-error lines
-  # above, and the documented path for building older C against GCC 14+.
-  add_compile_options($<$<COMPILE_LANGUAGE:C>:-fpermissive>)
+  # GCC-only flags: the macOS default compiler is Apple clang (via the
+  # /usr/bin/gcc c99 shim), which rejects both of these.
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fplan9-extensions>)
+    # GCC 14 promoted several long-standing C leniencies to hard errors
+    # (int<->pointer for a known prototype, incompatible-pointer arg types,
+    # implicit int/function). The WIP decomp still trips these (e.g.
+    # append_text_picked_up's vestigial u8* params in propobj.c). -fpermissive
+    # downgrades them to warnings — the C counterpart of the -Wno-error lines
+    # above, and the documented path for building older C against GCC 14+.
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fpermissive>)
   endif()
 endif()
 
@@ -468,48 +455,36 @@ elseif(UNIX AND NOT APPLE)
   # relocations are fine (unlike a 0x140000000 base, which needs mcmodel=large).
   # This is the ELF analogue of the Windows build's fixed 0x140000000 base.
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-Ttext-segment=0x20000000")
-endif()
-
-# libc++ requires its own headers to precede any C standard library on the
-# include path, and it checks: <cstddef> includes <stddef.h> and errors out if
-# what it got was not libc++'s stddef.h. Our -I list below puts port/shim and
-# the decomp's include/ first, which is right for the game's C code and wrong
-# for the C++ TUs in port/fast3d. Prepending c++/v1 for those TUs only fixes
-# the check; libc++'s wrapper then #include_next's onward, past c++/v1, and
-# lands on port/shim, which routes to the real host header.
-#
-# Attached per source file rather than with a COMPILE_LANGUAGE genex, because
-# the Xcode generator does not reliably turn a genex-guarded -I into a
-# per-language header search path. See PORT_CXX_STDLIB_DIR use below.
-# The SDK path clang prints in its diagnostics is virtual: Xcode mounts the
-# toolchain's c++/v1 into the SDK with a VFS overlay, so
-# <sdk>/usr/include/c++/v1 does not exist on disk and IS_DIRECTORY says no.
-# The compiler's own directory is the reliable anchor.
-set(PORT_CXX_STDLIB_DIR "")
-if(APPLE)
-  get_filename_component(_cxxbin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-  foreach(_c
-      "${_cxxbin}/../include/c++/v1"
-      "${PORT_APPLE_SDK}/usr/include/c++/v1")
-    get_filename_component(_c "${_c}" ABSOLUTE)
-    if(NOT PORT_CXX_STDLIB_DIR AND IS_DIRECTORY "${_c}")
-      set(PORT_CXX_STDLIB_DIR "${_c}")
-    endif()
-  endforeach()
-  if(PORT_CXX_STDLIB_DIR)
-    message(STATUS "libc++ headers: ${PORT_CXX_STDLIB_DIR}")
+elseif(APPLE)
+  # Mach-O executables normally reserve [0, 4 GiB) as __PAGEZERO. The x86_64
+  # (Intel) port needs fixed mappings at 0x10000000 (ROM), 0x70000000 (s32-safe
+  # DRAM) and 0x80000000 (KSEG0 mirror), so shrink the guard to 64 KiB and keep
+  # null/low-pointer protection only that far (#88).
+  #
+  # D609: on arm64 macOS that flag is FATAL AT EXEC, not at link time. The
+  # Apple-Silicon kernel enforces the 4 GiB guard region (SVE): an image whose
+  # __PAGEZERO is smaller than 0x100000000 is SIGKILL'd by the kernel during
+  # exec, before dyld runs - no output, no crash report, no unified-log entry
+  # at unprivileged levels, and lldb refuses the image ("Malformed Mach-o file").
+  # Reproduced with a 6-line C program: `gcc probe.c -Wl,-pagezero_size,0x10000`
+  # exits 137 (128+9); the same program with the default pagezero exits 7. The
+  # arm64 port does not need the shrink at all - portaddr.h already shifts the
+  # whole N64 window up by PORT_ADDR_BASE = 16 TiB, so every required mapping
+  # (ROM, DRAM V1/K0) lives far above the guard; verified with the same minimal
+  # probe (shm_open + the two MAP_FIXED mmaps at 0x100070000000 / 0x100080000000
+  # alias correctly and exit 7). So: shrink on x86_64 only, default on arm64.
+  if(TARGET_ARCH MATCHES "^aarch64$")
+    message(STATUS "arm64 macOS: keeping the default 4 GiB __PAGEZERO (arena is at PORT_ADDR_BASE)")
   else()
-    message(WARNING
-      "No libc++ headers found next to ${CMAKE_CXX_COMPILER} or under "
-      "${PORT_APPLE_SDK}; the C++ TUs will resolve <cstddef> and friends "
-      "against the decomp's N64 headers")
+    set(CMAKE_EXE_LINKER_FLAGS
+      "${CMAKE_EXE_LINKER_FLAGS} -Wl,-pagezero_size,0x10000")
   endif()
 endif()
 
 # port/shim first: PC-only shadow headers (bondtypes.h, bondconstants.h,
 # PR/gbi.h) that fix N64-compiler assumptions without touching src/ or
 # include/. Inert in the N64 build (its Makefile never sees port/shim).
-set(PORT_INCLUDE_DIRS
+include_directories(
   "${CMAKE_SOURCE_DIR}/port/shim"
   "${CMAKE_SOURCE_DIR}"
   "${CMAKE_SOURCE_DIR}/include"
@@ -518,39 +493,25 @@ set(PORT_INCLUDE_DIRS
   "${CMAKE_SOURCE_DIR}/src/game"
   "${CMAKE_SOURCE_DIR}/src/libultra"
   "${CMAKE_SOURCE_DIR}/src/libultra/audio"
+  "${CMAKE_SOURCE_DIR}/src/libultra/gu"
   "${CMAKE_SOURCE_DIR}/port/include"
   "${CMAKE_BINARY_DIR}/port/include"
 )
-include_directories(${PORT_INCLUDE_DIRS})
 
 # ----------------------------------------------------------------------------
 # Dependencies: SDL2, zlib, OpenGL
 # ----------------------------------------------------------------------------
 set(LIBS "")
-# Mirrored onto the port_cxx target below, which clears its inherited
-# INCLUDE_DIRECTORIES to control include order.
-set(PORT_EXTRA_INCLUDE_DIRS "")
 
-if(TARGET_IOS)
-  # Targets came from the vendored-dependency section above, which runs before
-  # any of our compile options so SDL2 and zlib build with clean flags.
-  include_directories(SYSTEM "${zlibsrc_SOURCE_DIR}" "${zlibsrc_BINARY_DIR}")
-  list(APPEND PORT_EXTRA_INCLUDE_DIRS "${zlibsrc_SOURCE_DIR}" "${zlibsrc_BINARY_DIR}")
-  set(ZLIB_INCLUDE_DIR "${zlibsrc_SOURCE_DIR}")
-  list(APPEND LIBS SDL2-static SDL2main zlibstatic)
-else()
-  find_package(SDL2 REQUIRED)
-  include_directories(SYSTEM "${SDL2_INCLUDE_DIR}")
-  list(APPEND PORT_EXTRA_INCLUDE_DIRS "${SDL2_INCLUDE_DIR}")
-  list(APPEND LIBS "${SDL2_LIBRARY}")
+find_package(SDL2 REQUIRED)
+include_directories(SYSTEM "${SDL2_INCLUDE_DIR}")
+list(APPEND LIBS "${SDL2_LIBRARY}")
 
-  find_package(ZLIB REQUIRED)
-  if(ZLIB_INCLUDE_DIR)
-    include_directories(SYSTEM "${ZLIB_INCLUDE_DIR}")
-    list(APPEND PORT_EXTRA_INCLUDE_DIRS "${ZLIB_INCLUDE_DIR}")
-  endif()
-  list(APPEND LIBS "${ZLIB_LIBRARY}")
+find_package(ZLIB REQUIRED)
+if(ZLIB_INCLUDE_DIR)
+  include_directories(SYSTEM "${ZLIB_INCLUDE_DIR}")
 endif()
+list(APPEND LIBS "${ZLIB_LIBRARY}")
 
 # Real <zlib.h> for port/src/rzdecomp.c (which backs decompressdata() with real
 # zlib). The game's own src/game/zlib.h sits on the -I path and shadows a plain
@@ -572,10 +533,6 @@ configure_file(
 if(NOT GL_LIBRARY)
   if(WIN32)
     set(GL_LIBRARY opengl32)
-  elseif(TARGET_IOS)
-    # No desktop GL on iOS. fast3d needs a GLES3 or Metal backend before this
-    # links; the framework is named here so the configure step gets that far.
-    set(GL_LIBRARY "-framework OpenGLES")
   elseif(APPLE)
     set(GL_LIBRARY "-framework OpenGL")
   else()
@@ -590,6 +547,8 @@ if(NOT EXTRA_LIBRARIES)
     set(EXTRA_LIBRARIES dbghelp -static-libstdc++ pthread)
   elseif(WIN32)
     set(EXTRA_LIBRARIES dbghelp -static-libstdc++)
+  elseif(APPLE)
+    set(EXTRA_LIBRARIES stdc++ m pthread)
   else()
     set(EXTRA_LIBRARIES stdc++ m dl pthread)
   endif()
@@ -602,16 +561,143 @@ list(APPEND LIBS "${EXTRA_LIBRARIES}")
 # Port layer (shims + software RSP).
 file(GLOB_RECURSE SRC_PORT      "${CMAKE_SOURCE_DIR}/port/src/*.c")
 file(GLOB_RECURSE SRC_PORT_CXX  "${CMAKE_SOURCE_DIR}/port/src/*.cpp")
-file(GLOB_RECURSE SRC_FAST3D_CXX "${CMAKE_SOURCE_DIR}/port/fast3d/*.cpp")
-file(GLOB_RECURSE SRC_FAST3D_C  "${CMAKE_SOURCE_DIR}/port/fast3d/glad/*.c")
+# E1: the LZMA SDK (Igor Pavlov, public domain; port/src/external/lzma, as it came) that reads the XBLA release's .7z.
+# Built as a library of its own with the host headers only: the repo's N64 stubs (include/stddef.h, stdlib.h) shadow
+# the host ones for every port source, and nothing in the SDK should be edited to fit them.
+file(GLOB SRC_LZMA "${CMAKE_SOURCE_DIR}/port/src/external/lzma/*.c")
+list(FILTER SRC_PORT EXCLUDE REGEX "/external/lzma/")
+# D1055: the netplay layer compiles only with GE_ONLINE=ON. port/src/net/ is
+# ALWAYS excluded from the port glob and re-added via SRC_NET below, so the
+# faithful build (GE_ONLINE off) links no net object and references no net
+# symbol (gate d); the net files are simply not compiled.
+list(FILTER SRC_PORT EXCLUDE REGEX "/src/net/")
+if(GE_ONLINE)
+  file(GLOB SRC_NET "${CMAKE_SOURCE_DIR}/port/src/net/*.c")
+  # ENet v1.3.17 (port/external/enet/, vendored with port/external/LICENSE.enet
+  # — see docs/dev/findings.md D1055). Built as its own library with the host
+  # headers only (the xbla_lzma pattern): the repo's N64 stubs (include/
+  # stdlib.h, string.h) shadow the host ones for every port source, and
+  # nothing in the library is edited to fit them. unix.c + win32.c are both
+  # compiled on every platform: each is self-guarded by ENet's own #ifdefs.
+  file(GLOB SRC_ENET "${CMAKE_SOURCE_DIR}/port/external/enet/*.c")
+  add_library(enet STATIC ${SRC_ENET})
+  set_target_properties(enet PROPERTIES INCLUDE_DIRECTORIES "")
+  target_include_directories(enet PRIVATE
+    # the upstream include/ layout (sources do #include "enet/enet.h")
+    "${CMAKE_SOURCE_DIR}/port/external/enet/include"
+    # (plus the generated versioninfo.h dir, which the global -include forces
+    # and which shadows nothing -- the xbla_lzma pattern)
+    "${CMAKE_BINARY_DIR}/port/include")
+  list(APPEND LIBS enet)
+  if(WIN32)
+    # enet_time_get() on Windows is timeGetTime() (winmm); the socket layer
+    # is Winsock2 (ws2_32: WSAFDIsSet & friends).
+    list(APPEND LIBS winmm ws2_32)
+  endif()
+else()
+  set(SRC_NET "")
+endif()
+add_library(xbla_lzma STATIC ${SRC_LZMA})
+set_target_properties(xbla_lzma PROPERTIES INCLUDE_DIRECTORIES "")
+# (only the generated versioninfo.h dir, which the global flags force-include and which shadows nothing)
+target_include_directories(xbla_lzma PRIVATE "${CMAKE_BINARY_DIR}/port/include")
+list(APPEND LIBS xbla_lzma)
+# D973: our own C must declare what it calls. An implicit declaration is
+# int-returning, which silently truncates a pointer or u8/bool return on
+# 64-bit; the global -Wno-error above exists only for the decomp's files.
+set_source_files_properties(${SRC_PORT} PROPERTIES
+  COMPILE_OPTIONS "-Werror=implicit-function-declaration")
+file(GLOB_RECURSE SRC_FAST3D    "${CMAKE_SOURCE_DIR}/port/fast3d/*.cpp"
+                               "${CMAKE_SOURCE_DIR}/port/fast3d/glad/*.c")
 
 # Generated absolute ROM asset symbols for this region (see
 # scripts/gen_romassets.py). Defines every obseg/ramrom/music label and the
 # ge007.ld segment markers as 0x10000000 + rom_offset, so `&symbol` / romCopy()
 # work once romdata.c maps the .z64 at 0x10000000.
-set(SRC_ROMASSETS "${CMAKE_SOURCE_DIR}/port/src/romassets_${ASSET_REGION}.s")
-if(NOT EXISTS ${SRC_ROMASSETS})
-  message(FATAL_ERROR "Missing ${SRC_ROMASSETS} — run: python3 scripts/gen_romassets.py ${ASSET_REGION}")
+set(SRC_ROMASSETS_INPUT "${CMAKE_SOURCE_DIR}/port/src/romassets_${ASSET_REGION}.s")
+if(NOT EXISTS ${SRC_ROMASSETS_INPUT})
+  message(FATAL_ERROR "Missing ${SRC_ROMASSETS_INPUT} — run: python3 scripts/gen_romassets.py ${ASSET_REGION}")
+endif()
+
+# Absolute symbols inside the reserved N64-DRAM region (port/src/dram.c):
+# cfb_16 (replaces src/cfb.c) and _bssSegmentEnd (mempool start marker).
+set(SRC_DRAM_SYMS_INPUT "${CMAKE_SOURCE_DIR}/port/src/dram_syms.S")
+
+# D441 high-arena test flavour: relocate the DRAM arena for test builds
+# (tier 1 = 0x90000000). Build option only — the default build is unchanged.
+#   GE_HIGHARENA_BASE=0x90000000 ./build-pc.sh ntsc-final
+# or -DGE_HIGHARENA_BASE=0x90000000 at configure time. The value must be a
+# C/asm integer literal; it overrides PORT_DRAM_V1_BASE in portaddr.h for
+# C, CXX and ASM (dram.c's mapping and the dram_syms.S absolute symbols both
+# follow it).
+set(GE_HIGHARENA_BASE "" CACHE STRING "Override PORT_DRAM_V1_BASE for test builds (high-arena flavour)")
+if(NOT GE_HIGHARENA_BASE)
+  set(GE_HIGHARENA_BASE "$ENV{GE_HIGHARENA_BASE}")
+endif()
+if(GE_HIGHARENA_BASE)
+  message(STATUS "GE_HIGHARENA_BASE = ${GE_HIGHARENA_BASE}")
+  set(_d441_arena_def "-DPORT_DRAM_V1_BASE=${GE_HIGHARENA_BASE}")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${_d441_arena_def}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${_d441_arena_def}")
+  set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} ${_d441_arena_def}")
+endif()
+
+# Apple: the two absolute-symbol files are converted to Mach-O spelling
+# (scripts/gen_macho_syms.py: .global -> .globl with a leading underscore,
+# ELF-style directives dropped). dram_syms.S is C-preprocessed first: it
+# pulls the arena bases from portaddr.h (PORT_ADDR_BASE + offset; the header
+# self-detects the 16 TiB arm64 base from its own __ASSEMBLER__ branch, no
+# -D needed), and the Mach-O assembler does not run the C preprocessor on
+# .s input. Only the high-arena test flavour passes a -D override.
+if(APPLE)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  # The generated .s files land in a build-dir subdir; CMake creates dirs for
+  # rules with C/C++ outputs only, so make it explicitly (the cc -E -o below
+  # fails with "No such file or directory" otherwise).
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/port/src")
+  set(SRC_ROMASSETS "${CMAKE_BINARY_DIR}/port/src/romassets_${ASSET_REGION}_macho.s")
+  set(SRC_DRAM_SYMS_EXPANDED "${CMAKE_BINARY_DIR}/port/src/dram_syms_expanded.s")
+  set(SRC_DRAM_SYMS "${CMAKE_BINARY_DIR}/port/src/dram_syms_macho.s")
+  add_custom_command(
+    OUTPUT "${SRC_ROMASSETS}"
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/scripts/gen_macho_syms.py"
+            --base "${PORT_ADDR_BASE}"
+            "${SRC_ROMASSETS_INPUT}" "${SRC_ROMASSETS}"
+    DEPENDS "${SRC_ROMASSETS_INPUT}"
+            "${CMAKE_SOURCE_DIR}/scripts/gen_macho_syms.py"
+    VERBATIM)
+  set(_dram_syms_pp_def "")
+  if(GE_HIGHARENA_BASE)
+    set(_dram_syms_pp_def "-DPORT_DRAM_V1_BASE=${GE_HIGHARENA_BASE}")
+  endif()
+  # D607: the COMMAND list must stay one CMake argument per argv element:
+  # quoting the whole "cc -E -I..." as ONE string works on Windows (cmd
+  # parses the command line) but /bin/sh on macOS/Linux treats the entire
+  # string as a single filename ("No such file or directory").
+  add_custom_command(
+    OUTPUT "${SRC_DRAM_SYMS_EXPANDED}"
+    COMMAND "${CMAKE_C_COMPILER}" "-E"
+            "-I${CMAKE_SOURCE_DIR}/port/include"
+            ${_dram_syms_pp_def}
+            "${SRC_DRAM_SYMS_INPUT}"
+            "-o" "${SRC_DRAM_SYMS_EXPANDED}"
+    DEPENDS "${SRC_DRAM_SYMS_INPUT}"
+            "${CMAKE_SOURCE_DIR}/port/include/portaddr.h"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${SRC_DRAM_SYMS}"
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/scripts/gen_macho_syms.py"
+            "${SRC_DRAM_SYMS_EXPANDED}" "${SRC_DRAM_SYMS}"
+    DEPENDS "${SRC_DRAM_SYMS_EXPANDED}"
+            "${CMAKE_SOURCE_DIR}/scripts/gen_macho_syms.py"
+    VERBATIM)
+  set_source_files_properties(${SRC_ROMASSETS} ${SRC_DRAM_SYMS_EXPANDED} ${SRC_DRAM_SYMS}
+    PROPERTIES GENERATED TRUE)
+else()
+  set(SRC_ROMASSETS "${SRC_ROMASSETS_INPUT}")
+  set(SRC_DRAM_SYMS "${SRC_DRAM_SYMS_INPUT}")
 endif()
 
 # Game code — compiled unmodified.
@@ -642,6 +728,39 @@ file(GLOB SRC_LIBAUDIO "${CMAKE_SOURCE_DIR}/src/libultra/audio/*.c")
 file(GLOB SRC_LIBULTRARE_AUDIO "${CMAKE_SOURCE_DIR}/src/libultrare/audio/*.c")
 # gu matrix helpers.
 file(GLOB SRC_GU "${CMAKE_SOURCE_DIR}/src/libultra/gu/*.c")
+
+# GCC for Darwin crashes while lowering the decomp's ELF-style
+# `#pragma weak alias = target` directives. Compile generated copies with
+# those directives removed, then provide their aliases in Mach-O assembly.
+set(SRC_MACHO_ALIASES "")
+if(APPLE)
+  set(_MACHO_GENERATED_SOURCES "")
+  set(_MACHO_WEAK_INPUTS
+    "${CMAKE_SOURCE_DIR}/src/game/lv.c"
+    "${CMAKE_SOURCE_DIR}/src/game/objective_status.c"
+    "${CMAKE_SOURCE_DIR}/src/game/spectrum.c"
+    "${CMAKE_SOURCE_DIR}/src/libultra/gu/sinf.c"
+    "${CMAKE_SOURCE_DIR}/src/libultra/gu/cosf.c")
+  foreach(_INPUT IN LISTS _MACHO_WEAK_INPUTS)
+    get_filename_component(_NAME "${_INPUT}" NAME)
+    set(_OUTPUT "${CMAKE_BINARY_DIR}/port/src/macho_${_NAME}")
+    add_custom_command(
+      OUTPUT "${_OUTPUT}"
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/scripts/strip_weak_pragmas.py"
+              "${_INPUT}" "${_OUTPUT}"
+      DEPENDS "${_INPUT}" "${CMAKE_SOURCE_DIR}/scripts/strip_weak_pragmas.py"
+      VERBATIM)
+    list(APPEND SRC_MACHO_ALIASES "${_OUTPUT}")
+    list(APPEND _MACHO_GENERATED_SOURCES "${_OUTPUT}")
+    list(REMOVE_ITEM SRC_GAME "${_INPUT}")
+    list(REMOVE_ITEM SRC_GU "${_INPUT}")
+  endforeach()
+  list(APPEND SRC_MACHO_ALIASES
+    "${CMAKE_SOURCE_DIR}/port/src/macho_weak_aliases.s")
+  set_source_files_properties(${_MACHO_GENERATED_SOURCES}
+    PROPERTIES GENERATED TRUE)
+endif()
 
 # VI mode table (DATA, not a driver): fr.c references osViModeTable ~15x.
 # This is the only libultra/io file we compile — the rest are hardware
@@ -750,95 +869,44 @@ list(PREPEND SRC_ENGINE "${CMAKE_SOURCE_DIR}")
 set(SRC
   ${SRC_GAME}
   ${SRC_PORT}
+  ${SRC_NET}
   ${SRC_ROMASSETS}
-  ${SRC_FAST3D_C}
+  ${SRC_DRAM_SYMS}
+  ${SRC_PORT_CXX}
+  ${SRC_FAST3D}
   ${SRC_LIBAUDIO}
   ${SRC_LIBULTRARE_AUDIO}
   ${SRC_LIBULTRARE_DATA}
   ${SRC_LIBULTRARE_LIBC}
   ${SRC_ASSETS}
   ${SRC_GU}
+  ${SRC_MACHO_ALIASES}
   ${SRC_ENGINE}
 )
 
 # ----------------------------------------------------------------------------
 # Target
 # ----------------------------------------------------------------------------
-# The C++ translation units are their own target purely so they can control
-# their include ORDER. libc++ requires its own headers to precede any C
-# standard library and it checks: <cstddef> includes <stddef.h> and errors out
-# if what came back was not libc++'s. The decomp ships stddef.h, string.h,
-# stdlib.h, math.h and limits.h, and the game's C code needs those first.
-#
-# Per-source COMPILE_OPTIONS cannot fix this: the Xcode generator puts per-file
-# flags after the target's HEADER_SEARCH_PATHS, so the decomp's -I list still
-# wins. A COMPILE_LANGUAGE genex on include directories is not supported by
-# that generator either. A separate target with its own list is the mechanism
-# that works. Once c++/v1 is genuinely first, libc++'s wrapper #include_next's
-# onward and lands on port/shim, which routes to the real host header.
-add_library(port_cxx STATIC ${SRC_FAST3D_CXX} ${SRC_PORT_CXX})
-# Unset it. Assigning "" leaves a one-element list holding an empty string,
-# which then sits at the head of the include order.
-set_property(TARGET port_cxx PROPERTY INCLUDE_DIRECTORIES)
-
-# -idirafter, not -I. Putting the SDK's c++/v1 first as a -I does not work:
-# clang drops a -I that duplicates a directory already on its system include
-# list, so the flag vanished and the decomp's headers stayed in front. Measured
-# on CI, with c++/v1 printed first in this very list and <cstddef> still
-# failing.
-#
-# -idirafter sidesteps the ordering question entirely: it places these after
-# every system directory regardless of flag order, so <stddef.h>, <math.h>,
-# <string.h>, <stdlib.h> and <limits.h> resolve to the SDK's and libc++'s
-# checks pass, while <PR/gbi.h>, "gfx_api.h" and friends still resolve because
-# nothing else provides them. port/shim only shadows decomp headers
-# (bondtypes.h, bondconstants.h, PR/*), never a system one, so nothing that
-# needs shadowing loses out.
-set(PORT_CXX_INCLUDE_DIRS ${PORT_INCLUDE_DIRS} ${PORT_EXTRA_INCLUDE_DIRS})
-set(PORT_CXX_IDIRAFTER "")
-foreach(_d IN LISTS PORT_CXX_INCLUDE_DIRS)
-  list(APPEND PORT_CXX_IDIRAFTER "-idirafter${_d}")
-endforeach()
-target_compile_options(port_cxx PRIVATE ${PORT_CXX_IDIRAFTER})
-# For the include directories the dependency targets carry as usage
-# requirements, chiefly SDL2's on iOS where it is built from source.
-target_link_libraries(port_cxx PRIVATE ${LIBS})
-message(STATUS "port_cxx include order (all -idirafter, i.e. after system):")
-foreach(_d IN LISTS PORT_CXX_INCLUDE_DIRS)
-  message(STATUS "  ${_d}")
-endforeach()
-
 set(BIN_NAME "ge007${BIN_REGION}.${TARGET_ARCH}")
-if(TARGET_IOS)
-  # An IPA is a zip with a .app under Payload/, so the target has to be a
-  # bundle. SideStore re-signs on device, which is why the build stays
-  # unsigned. Configure with -DPORT_IOS_BUNDLE_ID=... to change the id.
-  set(PORT_IOS_BUNDLE_ID "dev.project516.goldeneye" CACHE STRING
-      "iOS bundle identifier")
-  configure_file(
-    "${CMAKE_SOURCE_DIR}/port/ios/Info.plist.in"
-    "${CMAKE_BINARY_DIR}/port/ios/Info.plist" @ONLY)
-  add_executable(ge007 MACOSX_BUNDLE ${SRC})
-  set_target_properties(ge007 PROPERTIES
-    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_BINARY_DIR}/port/ios/Info.plist"
-    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${PORT_IOS_BUNDLE_ID}"
-    XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
-    XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
-    XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2")
-  message(STATUS "iOS bundle: GoldenEye.app (${PORT_IOS_BUNDLE_ID})")
-else()
-  add_executable(ge007 ${SRC})
+# D905: lv.c calls skyRender(); route that one call through port/src/xblabackdrop.c
+# (which calls the real skyRender, then draws an XBLA level backdrop if one is installed)
+set_source_files_properties("${CMAKE_SOURCE_DIR}/src/game/lv.c" PROPERTIES COMPILE_DEFINITIONS "skyRender=portSkyRenderHook")
+
+add_executable(ge007 ${SRC})
+target_link_libraries(ge007 ${LIBS})
+if(GE_ONLINE)
+  # #include <enet/enet.h> in the net layer (port/include is already on the
+  # global include path for "net/net.h").
+  target_include_directories(ge007 PRIVATE "${CMAKE_SOURCE_DIR}/port/external/enet/include")
 endif()
-target_link_libraries(ge007 port_cxx ${LIBS})
-if(TARGET_IOS)
-  # The bundle name is what shows on the home screen; keep the ROM-id suffix
-  # out of it.
-  set_target_properties(ge007 PROPERTIES OUTPUT_NAME "GoldenEye")
-else()
-  set_target_properties(ge007 PROPERTIES OUTPUT_NAME "${BIN_NAME}")
-endif()
+set_target_properties(ge007 PROPERTIES OUTPUT_NAME "${BIN_NAME}")
 if(WIN32)
   set_target_properties(ge007 PROPERTIES WIN32_EXECUTABLE TRUE)
+  # Explorer/taskbar icon: the original crosshair mark (cmake/icon/ge007.rc,
+  # a static resource script; the ge007.ico it references is generated by
+  # tools_pc/make_icon.py). Compiled by the resource compiler; ge007.ico is
+  # resolved relative to this .rc file.
+  target_sources(ge007 PRIVATE cmake/icon/ge007.rc)
 endif()
 
 message(STATUS "Output binary: ${BIN_NAME}")

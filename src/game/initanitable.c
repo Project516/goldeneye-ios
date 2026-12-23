@@ -1,23 +1,27 @@
 #include <ultra64.h>
 #include <memp.h>
 #include "initanitable.h"
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include "objecthandler.h"
 #include "bondgame.h"
 
 /* D33: ROM-file endianness fixup for the animation data segment (port layer). */
 #include "romdata.h"
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 
 //bss
 
 // Where animation frames are saved. Can possibly hold as much as nine, but the game will ever store four at maximum.
 #ifdef PORT
-/* D59: lives in DRAM, bound by port/src/dram.c, because loadAnimationFrame()
- * addresses it through s32 fields and a (u32) cast — host BSS would truncate
- * to a wild pointer. N64 build keeps the original BSS array. */
-extern char *animations_frame_buffer;
+/* D59: relocated into DRAM by port/src/dram_syms.s (absolute symbol at
+ * 0x707FFD30) because loadAnimationFrame() addresses it through s32 fields
+ * and a (u32) cast — PC BSS (0x140xxxxxx) would truncate to a wild pointer.
+ * N64 build keeps the original BSS array. */
+extern char animations_frame_buffer[0x2D0];
 #else
 char animations_frame_buffer[0x2D0];
 #endif
@@ -33,16 +37,8 @@ struct animation_table_data * ptr_animation_table;
 //data
 struct bondstruct_unk_animation_related D_80029D60 = {
     NULL,
-#ifdef PORT
-    /* animations_frame_buffer is not a link-time constant on the port, so
-     * both pointers are filled in by alloc_load_expand_ani_table() below,
-     * which is the only thing that reads this struct. */
-    NULL,
-    NULL
-#else
     &animations_frame_buffer, // Two pointers. One always points to the start of the buffer, the other can be modified.
     &animations_frame_buffer
-#endif
 };
 
 s32 animation_table_ptrs1[] = {
@@ -255,12 +251,6 @@ struct anim_entry
     s32 unk10;
 };
 
-#ifdef PORT
-#define ANIM_HOSTPTR(v) N64_TO_HOST(v)
-#else
-#define ANIM_HOSTPTR(v) ((void *)(v))
-#endif
-
 void expand_ani_table_entries(s32** arg0)
 {
     /* D33: iterate as s32 * (4 bytes/iter). As s32 ** the loop advanced 8
@@ -271,20 +261,16 @@ void expand_ani_table_entries(s32** arg0)
     var_v0 = (s32 *)arg0;
     while (*var_v0 != 0) {
         if (*var_v0 != 1) {
-            /* The table holds 32-bit N64 addresses and the arithmetic stays
-             * 32-bit, which is fine: the window base is 4 GiB-aligned, so
-             * truncating a host pointer yields exactly this offset. Only the
-             * dereference needs the base put back. */
-            *var_v0 = (s32)((s32)*var_v0 + (s32)(uintptr_t)(&ptr_animation_table->data));
-            ((struct anim_entry *)ANIM_HOSTPTR(*var_v0))->unk08 += (s32)(uintptr_t)&ptr_animation_table->data;
-            ((struct anim_entry *)ANIM_HOSTPTR(*var_v0))->unk10 += (s32)(uintptr_t)&ptr_animation_table->data;
+            *var_v0 = (s32)((s32)*var_v0 + (s32)(&ptr_animation_table->data));
+            PORT_N64PTR(struct anim_entry, *var_v0)->unk08 += (s32)&ptr_animation_table->data;
+            PORT_N64PTR(struct anim_entry, *var_v0)->unk10 += (s32)&ptr_animation_table->data;
         }
         var_v0++;
     }
 
     for (var_v0 = (s32 *)arg0; *var_v0 != 0; var_v0++) {
         if (*var_v0 != 1) {
-            *(s32 *)ANIM_HOSTPTR(*var_v0) += (s32)(uintptr_t)&_animation_entriesSegmentRomStart;
+            *PORT_N64PTR(s32, *var_v0) += (s32)&_animation_entriesSegmentRomStart;
         }
     }
 }
@@ -294,10 +280,6 @@ void alloc_load_expand_ani_table(void)
     s32 animsDataSegmentSize;
     
     osCreateMesgQueue(&animMsgQ, animMesg, 8);
-#ifdef PORT
-    D_80029D60.animBufferPtr1 = animations_frame_buffer;
-    D_80029D60.animBufferPtr2 = animations_frame_buffer;
-#endif
     initAnimationsBuffer(&D_80029D60, &animMsgQ, &dword_CODE_bss_80069458);
     
     animsDataSegmentSize = (s32)&_animation_dataSegmentEnd - (s32)&_animation_dataSegmentStart;

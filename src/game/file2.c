@@ -13,7 +13,7 @@
 /* GE_SAVELOG=1: trace the campaign-unlock -> EEPROM write/validate chain
  * (progression not persisting across restart -- M-30). No logic change. */
 #include <stdlib.h>
-#define SAVELOG(...) do { if (getenv("GE_SAVELOG")) osSyncPrintf("SAVELOG: " __VA_ARGS__); } while (0)
+#define SAVELOG(...) do { static int s_savelog = -1; if (s_savelog < 0) s_savelog = getenv("GE_SAVELOG") != NULL; if (s_savelog) osSyncPrintf("SAVELOG: " __VA_ARGS__); } while (0)
 #else
 #define SAVELOG(...) ((void)0)
 #endif
@@ -392,6 +392,44 @@ bool fileGetIsCheatUnlocked(save_data *save, s32 cheat)
 {
     s32 bits;
 
+#ifdef PORT
+    /* D225 (dev-tooling QoL): both mission-select gating (file.c) and the
+     * cheat-menu availability check (front.c frontCheckIfCheatIsUnlocked)
+     * route through this single, side-effect-free bitfield read -- a debug
+     * env toggle here unlocks both in one place. Default off, no save-file
+     * mutation (query-time override only, cannot corrupt or leak into a
+     * shipped save). */
+    {
+        static int s_unlockAll = -1;
+        if (s_unlockAll < 0) s_unlockAll = getenv("GE_DEBUG_UNLOCKALL") != NULL;
+        if (s_unlockAll) return TRUE;
+    }
+    /* D442 (RULE-2-SIGNOFF, maintainer opt-in port feature): the
+     * Game.AllUnlocked setting is a pure query-time override -- the save is
+     * never read or mutated for it, so nothing leaks into ge007.eep (D387)
+     * and cheats earned while it is on persist normally. portAllUnlocked is
+     * defined in port/src/video.c; levels/007 mode come from the game's own
+     * debug flags seeded in port/src/main.c. */
+    {
+        extern s32 portAllUnlocked;
+        if (portAllUnlocked) return TRUE;
+    }
+    /* D301 (github #87): callers (front.c mode-select cheat rows, file.c
+     * briefing cheat check) pass fileGetSaveForFoldernum(selected_folder_num)
+     * straight through with no NULL check. On real N64 that lookup can
+     * never miss for the currently-selected folder; on PC it can, whenever
+     * the folder's save slot fails fileValidateSaves()'s CRC check or was
+     * never populated for the active folder (D299's SkipIntro case was one
+     * such route; this guards every route, not just that one). Returning
+     * "not unlocked" here is the same safe default the CRC-fail path
+     * already produces for other cheat state. No N64 behavior change --
+     * this branch is unreachable on real hardware. */
+    if (save == NULL)
+    {
+        return FALSE;
+    }
+#endif
+
     if (cheat >= 0 && cheat < CHEAT_INPUT_BUFFER_SIZE)
     {
         bits = save->unlocked_cheats_1 | save->unlocked_cheats_3 << 0x18 | save->unlocked_cheats_3 << 0x10 | save->unlocked_cheats_2 << 8;
@@ -653,6 +691,22 @@ STAGESTATUS fileIsStageUnlockedAtDifficulty(s32 foldernum, LEVEL_SOLO_SEQUENCE l
 {
     save_data* save;
     s32 i;
+
+#ifdef PORT
+    /* D442 (RULE-2-SIGNOFF, maintainer opt-in port feature): Game.AllUnlocked
+     * reports every stage/difficulty as COMPLETED, query-time only -- the save
+     * is never read or mutated for it. Needed because g_AppendCheatSinglePlayer
+     * mission-select (front.c) accepts only COMPLETED, and the MP-character,
+     * Magnum/Laser/Golden Gun and cheat.c level-unlock checks compare against
+     * COMPLETED. Same bounds as the real path below. */
+    {
+        extern s32 portAllUnlocked;
+        if (portAllUnlocked &&
+            (levelid >= SP_LEVEL_DAM && levelid < SP_LEVEL_MAX) &&
+            (difficulty >= DIFFICULTY_AGENT && difficulty < DIFFICULTY_MAX))
+            return STAGESTATUS_COMPLETED;
+    }
+#endif
 
     if (( fileIsFolderValid(foldernum)) &&
         (levelid >= SP_LEVEL_DAM && levelid < SP_LEVEL_MAX) &&

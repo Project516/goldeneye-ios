@@ -53,7 +53,13 @@ if len(sys.argv) > 1 and sys.argv[1] in ("ntsc-final", "pal-final", "jpn-final")
 ROM_PATH = f"data/ge007.{REGION}.z64"
 OUT_DIR = f"data/pccg-{REGION}"
 TABLE = "assets/obseg/file_resource_table.inc.c"
-FILELIST = "scripts/filelist.u.csv"
+# D258: each region has its own ROM layout; read its own filelist
+FILELIST = "scripts/filelist.%s.csv" % {"ntsc-final": "u", "pal-final": "e", "jpn-final": "j"}[REGION]
+# mod-pipeline overrides (modprepare.py): see d43_emit.py
+for _i, _a in enumerate(sys.argv):
+    if _a == "--rom" and _i + 1 < len(sys.argv): ROM_PATH = sys.argv[_i + 1]
+    elif _a == "--filelist" and _i + 1 < len(sys.argv): FILELIST = sys.argv[_i + 1]
+    elif _a == "--out" and _i + 1 < len(sys.argv): OUT_DIR = sys.argv[_i + 1]
 
 if not os.path.exists(ROM_PATH):
     print(f"SKIP: {ROM_PATH} not present in this environment", file=sys.stderr)
@@ -409,6 +415,21 @@ for line in open(TABLE):
     if m:
         table_names.append(m.group(1))
 
+# Mod runs (--filelist): the mod's own table may name bg/stan files the
+# vanilla table lacks (Compilation: bg_cmp_all_p / Tbg_cmp_all_p_stanZ);
+# convert those too, taken from the mod's filelist.
+if "--filelist" in sys.argv:
+    _seen = set(table_names)
+    for _base in fl_by_base:
+        _n = None
+        if re.match(r"bg_\w+_all_p$", _base) or _base == "bgx":
+            _n = "bg/" + _base + ".seg"
+        elif _base.startswith("Tbg_") or _base == "TbgxZ":
+            _n = _base
+        if _n and _n not in _seen:
+            table_names.append(_n)
+            _seen.add(_n)
+
 n_seg = n_stan = 0
 for name in table_names:
     if name.startswith("bg/") and name.endswith(".seg"):
@@ -449,7 +470,13 @@ for name in table_names:
 
 print(f"converted: {n_seg} bg/*.seg + {n_stan} Tbg_*_stanZ files")
 
-if errors:
+if errors and "--soft" in sys.argv:
+    # mod runs: a file that does not convert was not emitted (it is simply
+    # not served converted); report it instead of failing the import.
+    print(f"\n{len(errors)} files DROPPED (--soft; not converted):")
+    for e in errors[:60]:
+        print("  ", e)
+elif errors:
     print(f"\n{len(errors)} ERRORS:")
     for e in errors[:60]:
         print("  ", e)

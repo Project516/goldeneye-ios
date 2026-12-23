@@ -35,37 +35,58 @@ extern int snprintf(char *str, size_t maxsize, const char *format, ...);
 #else
   /* POSIX: mmap the ROM at the fixed cart address (mirrors the VirtualAlloc
    * path). <sys/mman.h> is a host header the decomp include path does not
-   * shadow. */
+   * shadow. <errno.h> is included further down, after ultra64.h. */
   #include <sys/mman.h>
+  /* Region re-exec guard (see romdataRegionReexec below): execv() and the
+   * own-exe path via /proc/self/exe. */
+  #include <unistd.h>
 #endif
 
+/* D38 again: <stdlib.h> is the decomp stub, so the env write used by the
+ * region re-exec guard is declared here rather than inherited. */
+#if defined(PLATFORM_WINDOWS)
+  extern int _putenv(const char *s);
+  extern void _exit(int status);   /* used by rdReexecExe: skips atexit (configSave) */
+#else
+  extern int setenv(const char *name, const char *value, int overwrite);
+#endif
+/* Same reason (see port/src/video.c, system.c): exit() is not in the stub. */
+extern void exit(int status); /* host libc; the decomp stdlib.h is a stub */
+
 #include "system.h"
-#include "n64mem.h"
 #include "fs.h"
 #include "romdata.h"
 #include "pcmodels.h"
 #include "pccg.h"
+#include "rommod.h"
+#include "romconvert.h"
+#include "portaddr.h"
 
 /* D50: struct font/fontchar layouts for the font-segment re-layout. Order
  * matters (see pcmodels.c): ultra64.h must finish before bondtypes.h. */
 #include <ultra64.h>
 #include "bondtypes.h"
 
-#define CART_BASE   0x10000000u
+#if !defined(PLATFORM_WINDOWS)
+/* Must come after ultra64.h: libc defines `errno` as a macro (glibc:
+ * `(*__errno_location ())`), which would rewrite the N64 `u8 errno;`
+ * fields in PR/os.h (OSContStatus, OSContPad, ...) into a function
+ * declaration and break the build ("field '__errno_location' declared as
+ * a function"). Only the mmap-failure diagnostic below reads errno. */
+  #include <errno.h>
+#endif
+
+#define CART_BASE   0x10000000u                          /* N64 cart address */
+/* Host address the ROM is mapped at (PORT_ADDR_BASE + CART_BASE; identity on
+ * Windows/Linux). Game-visible 32-bit cart values stay CART_BASE-based; this
+ * is only for the mapping and the host-side pointers into it. */
+#define CART_HOST   ((uintptr_t)portN64ToHost(CART_BASE))
 
 static u8  *rom = NULL;        /* heap copy (fallback path) */
 static u32  romSize = 0;
 static int  mappedAtCartBase = 0;
 #if !defined(PLATFORM_WINDOWS)
 static unsigned long long mappedLen = 0;  /* munmap() needs the length */
-
-/* Every path romdataInit() tried, newline separated. Kept after the call so
- * the failure can be reported somewhere the user can actually see it: "$S/"
- * and "$E/" expand per platform, so the list is the only useful answer to
- * "where should I put the ROM". */
-static char s_triedPaths[1024] = "";
-
-const char *romdataGetSearchPaths(void) { return s_triedPaths; }
 #endif
 
 /* D34 (docs/internals.md): PE image base, low 32 bits zero. On N64 the
@@ -83,18 +104,33 @@ unsigned char *g_pc_animdata_base = NULL;
  * data/ takes precedence. */
 static const char *romFileCandidates(void)
 {
-#if GE007_IS_PAL
+#if defined(VERSION_EU)
     return "ge007.pal-final.z64|baserom.e.z64";
+#elif defined(VERSION_JP)
+    return "ge007.jpn-final.z64|baserom.j.z64";
 #else
     return "ge007.ntsc-final.z64|baserom.u.z64";
 #endif
 }
 
+/* D1222 (chaos sign-off 2026-11-24): a player who starts the game with no
+ * usable ROM used to see the window vanish -- the reason was only in the log.
+ * romdataInit() fills this with a sentence for them; main.c shows it in a
+ * message box (unless the run is redirected, i.e. a harness or a gate). */
+static char s_userError[640];
+const char *romdataUserError(void) { return s_userError; }
+
+/* Every GoldenEye cart is 96 Mbit. A shorter file passes the header check and
+ * then dies in a DMA read with a FATAL (chaos matrix m04), so refuse it here. */
+#define GE_CART_BYTES 0xC00000u
+
 static int romHeaderValid(const u8 *h, char *err, size_t errsz)
 {
     static const u8 magic[4] = { 0x80, 0x37, 0x12, 0x40 };
-#if GE007_IS_PAL
+#if defined(VERSION_EU)
     const char country = 'P';
+#elif defined(VERSION_JP)
+    const char country = 'J';
 #else
     const char country = 'E';
 #endif
@@ -120,7 +156,409 @@ static int romHeaderValid(const u8 *h, char *err, size_t errsz)
     return 1;
 }
 
+/* --------------------------------------------------------------------------
+ * Region re-exec guard.
+ *
+ * One exe is built per region (CMakeLists.txt names the binary
+ * "ge007<binregion>.<arch>", and romFileCandidates()/romHeaderValid() only
+ * accept this build's region), so a PAL/JP user who double-clicks the US exe
+ * dead-ends with "no ROM found" or a country-byte rejection -- most often
+ * because the first-run converter staged their ROM as data/ge007.pal-final.z64.
+ * Instead of failing, launch the sibling exe that matches the ROM the user
+ * actually has, passing this process's argv[1..] through unchanged, and exit
+ * with its exit code.
+ *
+ * Loop guard: GE_REGION_REEXEC=1 is put in our environment before the child
+ * starts (it inherits it), and the guard never fires again when it is already
+ * set. Nothing here runs when the right-region ROM is present: the guard is
+ * only reached on the give-up paths. Spawn/wait patterns are copied from
+ * port/src/romconvert.c.
+ * -------------------------------------------------------------------------- */
+
+/* Region tag as it appears in the binary name: "" US, ".pal" EU, ".jpn" JP. */
+static const char *ownRegionTag(void)
+{
+#if defined(VERSION_EU)
+    return ".pal";
+#elif defined(VERSION_JP)
+    return ".jpn";
+#else
+    return "";
+#endif
+}
+
+static const char *regionTagForCountry(u8 country)
+{
+    switch (country) {
+    case 'E': return "";
+    case 'P': return ".pal";
+    case 'J': return ".jpn";
+    default:  return NULL;
+    }
+}
+
+static const char *regionDisplayName(const char *tag)
+{
+    if (strcmp(tag, ".pal") == 0) return "PAL";
+    if (strcmp(tag, ".jpn") == 0) return "JPN";
+    return "NTSC";
+}
+
+/* Is this a valid GoldenEye ROM for a DIFFERENT region? Returns that region's
+ * tag, else NULL. Same field checks as romHeaderValid(), minus the country. */
+static const char *crossRegionRomTag(const u8 *h)
+{
+    static const u8 magic[4] = { 0x80, 0x37, 0x12, 0x40 };
+    const char *tag;
+    if (memcmp(h, magic, 4) != 0)                 return NULL;
+    if (memcmp(h + 0x20, "GOLDENEYE", 9) != 0)    return NULL;
+    if (h[0x3C] != 'G' || h[0x3D] != 'E')         return NULL;
+    tag = regionTagForCountry(h[0x3E]);
+    if (!tag || strcmp(tag, ownRegionTag()) == 0) return NULL;
+    return tag;
+}
+
+/* No own-region ROM on disk at all: is one of the other regions' staged ROMs
+ * there (data/ge007.<region>.z64, or the repo-root baserom.<r>.z64)? */
+static const char *siblingTagFromRomOnDisk(void)
+{
+    static const char *names[6] = {
+        "ge007.ntsc-final.z64", "baserom.u.z64",
+        "ge007.pal-final.z64",  "baserom.e.z64",
+        "ge007.jpn-final.z64",  "baserom.j.z64"
+    };
+    static const char *locs[3] = { "$S/", "$E/", "./" };
+    int i, li;
+    for (i = 0; i < 6; i++) {
+        for (li = 0; li < 3; li++) {
+            char rel[1024];
+            /* sysResolvePath() returns a static buffer; use it immediately. */
+            snprintf(rel, sizeof(rel), "%s%s", locs[li], names[i]);
+            FSFile *f = fsOpen(sysResolvePath(rel), "rb");
+            if (!f)
+                continue;
+            u8 h[64];
+            int n = fsRead(f, h, (int32_t)sizeof(h));
+            fsClose(f);
+            if (n < 64)
+                continue;
+            const char *tag = regionTagForCountry(h[0x3E]);
+            if (tag && strcmp(tag, ownRegionTag()) != 0)
+                return tag;
+        }
+    }
+    return NULL;
+}
+
+/* Full path of the sibling-region exe next to this one, e.g. this is
+ * ".../ge007.x86_64.exe" and tag is ".pal" -> ".../ge007.pal.x86_64.exe".
+ * Derived from this exe's own name so arch + extension always match. */
+static int siblingExePath(const char *tag, char *out, size_t outsz)
+{
+    char exe[1024];
+    char *base;
+    const char *own = ownRegionTag();
+    size_t ownLen = strlen(own);
+
+#if defined(PLATFORM_WINDOWS)
+    DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)(sizeof(exe) - 1));
+    if (n == 0 || n >= sizeof(exe))
+        return 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = 0;
+    } else {
+        const char *a0 = sysArgAt(0);
+        if (!a0 || !*a0)
+            return 0;
+        snprintf(exe, sizeof(exe), "%s", a0);
+    }
+#endif
+
+    {
+        char *fs = strrchr(exe, '/');
+        char *bs = strrchr(exe, '\\');
+        base = (fs && (!bs || fs > bs)) ? fs : bs;
+    }
+    base = base ? base + 1 : exe;
+    if (strncmp(base, "ge007", 5) != 0)
+        return 0;                                  /* renamed/probe binary */
+    if (strncmp(base + 5, own, ownLen) != 0)
+        return 0;                                  /* unexpected naming */
+    snprintf(out, outsz, "%.*sge007%s%s",
+             (int)(base - exe), exe, tag, base + 5 + ownLen);
+    return 1;
+}
+
+#if defined(PLATFORM_WINDOWS)
+/* Command-line building: the same quoting rules as romconvert.c's
+ * rcAppendRaw()/rcQuoteArg() (CommandLineToArgvW semantics). */
+static int rdAppendRaw(char *cmd, size_t cap, size_t *n, const char *s)
+{
+    size_t l = strlen(s);
+    if (*n + l + 1 > cap)
+        return 0;
+    memcpy(cmd + *n, s, l + 1);
+    *n += l;
+    return 1;
+}
+
+static int rdQuoteArg(char *cmd, size_t cap, size_t *n, const char *arg)
+{
+    size_t i = *n, bs = 0;
+    if (i + 1 >= cap)
+        return 0;
+    cmd[i++] = '"';
+    for (; *arg; arg++) {
+        if (*arg == '\\') {
+            bs++;
+            if (i + 1 >= cap) return 0;
+            cmd[i++] = '\\';
+            continue;
+        }
+        if (*arg == '"') {
+            if (i + bs + 2 >= cap) return 0;
+            while (bs--) cmd[i++] = '\\';   /* double the run */
+            cmd[i++] = '\\';
+            cmd[i++] = '"';
+        } else {
+            if (i + 1 >= cap) return 0;
+            cmd[i++] = *arg;
+        }
+        bs = 0;
+    }
+    if (i + bs + 2 > cap) return 0;
+    while (bs--) cmd[i++] = '\\';
+    cmd[i++] = '"';
+    cmd[i] = 0;
+    *n = i;
+    return 1;
+}
+
+/* Run `exePath <argv[1..]>`, wait, and exit with its code. Returns -1 when it
+ * could not be started (caller then falls back to the normal error path). */
+static int rdReexecExe(const char *exePath)
+{
+    char cmd[4096];
+    size_t n = 0;
+    if (!rdQuoteArg(cmd, sizeof(cmd), &n, exePath))
+        return -1;
+    for (int i = 1; i < sysArgCount(); i++) {
+        if (!sysArgAt(i))
+            continue;
+        if (!rdAppendRaw(cmd, sizeof(cmd), &n, " ") ||
+            !rdQuoteArg(cmd, sizeof(cmd), &n, sysArgAt(i)))
+            return -1;
+    }
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd, -1, NULL, 0);
+    if (wlen <= 0)
+        return -1;
+    WCHAR *wcmd = (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR));
+    if (!wcmd)
+        return -1;
+    MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, wlen);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    /* D1222: the child inherits no handles, so its own stderr check would see
+     * an Explorer launch even when a harness or gate redirected ours, and its
+     * start-up message box would block that run. Pass the decision on. */
+    {
+        HANDLE eh = GetStdHandle(STD_ERROR_HANDLE);
+        DWORD et = (eh && eh != INVALID_HANDLE_VALUE) ? GetFileType(eh) : FILE_TYPE_UNKNOWN;
+        if (et == FILE_TYPE_DISK || et == FILE_TYPE_PIPE)
+            SetEnvironmentVariableA("GE_NOMSGBOX", "1");
+    }
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        sysLogPrintf(LOG_WARNING, "romdata: CreateProcessW failed (error %lu)",
+                     (unsigned long)GetLastError());
+        free(wcmd);
+        return -1;
+    }
+    free(wcmd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    /* Any exit code is the child's, including crash codes (0xC0000005 is
+     * negative as an int). _exit, not exit: portAtExit (registered before
+     * romdataInit) would run configSave() and overwrite the ini the child
+     * wrote during its session. */
+    _exit((int)code);
+    return -1;
+}
+#else
+/* Replace this process with the sibling exe, so its exit code is ours. */
+static int rdReexecExe(const char *exePath)
+{
+    char *argvBuf[64];
+    int c = 0;
+    argvBuf[c++] = (char *)exePath;
+    for (int i = 1; i < sysArgCount() && c < (int)(sizeof(argvBuf) / sizeof(argvBuf[0])) - 1; i++) {
+        if (sysArgAt(i))
+            argvBuf[c++] = (char *)sysArgAt(i);
+    }
+    argvBuf[c] = NULL;
+    execv(exePath, argvBuf);
+    return -1;   /* execv failed */
+}
+#endif
+
+/* Try to hand off to the sibling-region exe. Returns 0 when no handoff
+ * happened (and fills `missingExe` with the exe name the user should run when
+ * the sibling is not next to this one). On success this never returns: the
+ * child's exit code becomes ours. */
+static int romdataRegionReexec(const char *tag, char *missingExe, size_t missingSz)
+{
+    char sib[1024];
+    if (!tag)
+        return 0;
+    if (!siblingExePath(tag, sib, sizeof(sib)))
+        return 0;
+    if (!fsExists(sib)) {
+        if (missingExe && missingSz) {
+            const char *name = strrchr(sib, '/');
+            if (!name)
+                name = strrchr(sib, '\\');
+            snprintf(missingExe, missingSz, "%.200s", name ? name + 1 : sib);
+        }
+        return 0;
+    }
+    if (getenv("GE_REGION_REEXEC")) {
+        sysLogPrintf(LOG_WARNING, "romdataInit: GE_REGION_REEXEC is already set; "
+                     "not relaunching %s (loop guard)", sib);
+        return 0;
+    }
+    sysLogPrintf(LOG_INFO, "romdata: ROM is region %s; relaunching %s",
+                 regionDisplayName(tag), sib);
+    /* Set the loop guard before the child starts: it inherits our environment. */
+#if defined(PLATFORM_WINDOWS)
+    _putenv("GE_REGION_REEXEC=1");
+#else
+    setenv("GE_REGION_REEXEC", "1", 1);
+#endif
+    rdReexecExe(sib);
+    sysLogPrintf(LOG_WARNING, "romdataInit: could not start %s", sib);
+    return 0;
+}
+
 static u32 romdataBswap32(u32 v); /* defined below; used by the D55 fixup */
+
+/* D230: RAW16 wavetable samples are stored big-endian s16 in the ROM (the
+ * N64 CPU reads them that way), but the PC mixer's resampler consumes
+ * host-native (little-endian) s16 — so every RAW16 instrument plays as a
+ * byte-swapped buzz. ADPCM nibble data is byte-order agnostic, which is why
+ * only RAW16 ranges are affected. The wavetable sample segments stay in the
+ * cart map (alBnkfNew() points straight at them; only the bank structs are
+ * re-laid out, D37), so bswap16 those ranges in place once the map is live.
+ * The walk mirrors the ALBankFile layout romdataFixupAudioBank() uses. */
+
+#define RAW16_MAX_RANGES 32
+
+struct raw16Range { u32 start, end; };
+
+static void romdataRaw16Swap(u8 *tbl, u32 tblSize, u32 base, s32 len,
+                             struct raw16Range *done, int *ndone)
+{
+    int i;
+    if (len <= 0 || base >= tblSize || (u32)len > tblSize - base) {
+        sysLogPrintf(LOG_ERROR, "romdataInit: D230 RAW16 wavetable out of "
+                 "range (base 0x%X len %d, segment 0x%X bytes)",
+                 base, len, tblSize);
+        return;
+    }
+    for (i = 0; i < *ndone; i++) {
+        /* Shared sample data (two instruments can point at the same range):
+         * swapping twice would undo the first swap. */
+        if (base >= done[i].start && base + (u32)len <= done[i].end)
+            return;
+    }
+    for (i = 0; i + 1 < len; i += 2) {
+        u8 t = tbl[base + i];
+        tbl[base + i] = tbl[base + i + 1];
+        tbl[base + i + 1] = t;
+    }
+    if (*ndone < RAW16_MAX_RANGES) {
+        done[*ndone].start = base;
+        done[*ndone].end = base + (u32)len;
+        (*ndone)++;
+    }
+}
+
+static void romdataRaw16Inst(const u8 *ctl, u32 ctlSize, u8 *tbl, u32 tblSize,
+                             struct raw16Range *done, int *ndone, u32 ioff)
+{
+    s16 scount;
+    u32 k;
+    if (!ioff || ioff + 16 > ctlSize)
+        return;
+    scount = (s16)((ctl[ioff + 14] << 8) | ctl[ioff + 15]); /* soundCount */
+    if (scount < 0)
+        return;
+    for (k = 0; k < (u32)scount; k++) {
+        u32 soff, wt;
+        if (ioff + 16 + 4 * k + 4 > ctlSize)
+            break;
+        soff = ((u32)ctl[ioff + 16 + 4 * k] << 24) |
+               ((u32)ctl[ioff + 17 + 4 * k] << 16) |
+               ((u32)ctl[ioff + 18 + 4 * k] << 8) |
+               (u32)ctl[ioff + 19 + 4 * k];
+        if (!soff || soff + 15 > ctlSize)
+            continue;
+        wt = ((u32)ctl[soff + 8] << 24) | ((u32)ctl[soff + 9] << 16) |
+             ((u32)ctl[soff + 10] << 8) | (u32)ctl[soff + 11];
+        if (!wt || wt + 20 > ctlSize)
+            continue;
+        if (ctl[wt + 8] == 1 /* AL_RAW16_WAVE */) {
+            u32 base = ((u32)ctl[wt] << 24) | ((u32)ctl[wt + 1] << 16) |
+                       ((u32)ctl[wt + 2] << 8) | (u32)ctl[wt + 3];
+            s32 len = (s32)(((u32)ctl[wt + 4] << 24) |
+                            ((u32)ctl[wt + 5] << 16) |
+                            ((u32)ctl[wt + 6] << 8) | (u32)ctl[wt + 7]);
+            romdataRaw16Swap(tbl, tblSize, base, len, done, ndone);
+        }
+    }
+}
+
+static void romdataRaw16Walk(const u8 *ctl, u32 ctlSize, u8 *tbl, u32 tblSize,
+                             struct raw16Range *done, int *ndone)
+{
+    s16 i;
+    if (ctlSize < 4 || ((ctl[0] << 8) | ctl[1]) != 0x4231 /* 'B1' */)
+        return;
+    for (i = 0; i < (s16)((ctl[2] << 8) | ctl[3]); i++) {
+        u32 boff, j;
+        s16 icount;
+        if (4 + 4 * (u32)i + 4 > ctlSize)
+            break;
+        boff = ((u32)ctl[4 + 4 * i] << 24) | ((u32)ctl[5 + 4 * i] << 16) |
+               ((u32)ctl[6 + 4 * i] << 8) | (u32)ctl[7 + 4 * i];
+        if (!boff || boff + 12 > ctlSize)
+            continue;
+        icount = (s16)((ctl[boff] << 8) | ctl[boff + 1]); /* instCount */
+        if (icount < 0)
+            continue;
+        romdataRaw16Inst(ctl, ctlSize, tbl, tblSize, done, ndone,
+                         ((u32)ctl[boff + 8] << 24) |
+                         ((u32)ctl[boff + 9] << 16) |
+                         ((u32)ctl[boff + 10] << 8) | (u32)ctl[boff + 11]);
+        for (j = 0; j < icount; j++) {
+            if (boff + 12 + 4 * (u32)j + 4 > ctlSize)
+                break;
+            romdataRaw16Inst(ctl, ctlSize, tbl, tblSize, done, ndone,
+                             ((u32)ctl[boff + 12 + 4 * j] << 24) |
+                             ((u32)ctl[boff + 13 + 4 * j] << 16) |
+                             ((u32)ctl[boff + 14 + 4 * j] << 8) |
+                             (u32)ctl[boff + 15 + 4 * j]);
+        }
+    }
+}
 
 /* The caller has placed a writable region of (romSize + sidecars) bytes at
  * CART_BASE. Populate it, load the sidecars, apply the D55 RLE-header fixup,
@@ -129,24 +567,93 @@ static u32 romdataBswap32(u32 v); /* defined below; used by the D55 fixup */
 static int romdataFinishCartMap(const char *tok, u8 *img,
                                 u32 sideTotal, u32 cgTotal)
 {
-    memcpy(N64_TO_HOST(CART_BASE), img, romSize);
+    memcpy((void *)CART_HOST, img, romSize);
     free(img);
     mappedAtCartBase = 1;
     sysLogPrintf(LOG_INFO, "romdataInit: %s (%u bytes) mapped at 0x%08X "
                  "(cart base)%s%s", tok, romSize, CART_BASE,
                  sideTotal ? ", + model sidecars" : "",
                  cgTotal ? ", + bg/stan sidecars" : "");
-    pcmodelsLoadSidecars(CART_BASE, romSize);
-    pccgLoadSidecars(CART_BASE + romSize + pcmodelsTotalSize());
+    pcmodelsLoadSidecars(CART_HOST, romSize);
+    pccgLoadSidecars(CART_HOST + romSize + pcmodelsTotalSize());
+
+    /* Mod-loader M1: the mod ROM + its sidecar image extend the cart region
+     * after the vanilla sidecars (no-op when no --mod is active). */
+    rommodLoadExtension(CART_BASE + romSize + pcmodelsTotalSize() +
+                        pccgTotalSize());
 
     /* D55: the RLE folder-menu background at `unknown2` has a big-endian w/h
      * header that rle_expand_8bit() reads little-endian; match the N64 .data
      * copy by swapping it in place (no-op if it already reads as LE). */
     {
-        extern void *unknown2; /* absolute cart address, not a host pointer */
-        u32 *hdr = (u32 *)N64_TO_HOST((uintptr_t)&unknown2);
+        extern void *unknown2; /* absolute cart address */
+        u32 *hdr = (u32 *)&unknown2;
         if ((u16)*hdr > 512 || (u16)(*hdr >> 16) > 512)
             *hdr = romdataBswap32(*hdr);
+    }
+
+    /* D230: byte-swap the RAW16 wavetable sample ranges in both bank trees
+     * (BE s16 in the ROM -> host LE for the mixer's resampler). */
+    {
+        extern u32 _sfxctlSegmentRomStart;
+        extern u32 _sfxtblSegmentRomStart;
+        extern u32 _instrumentsctlSegmentRomStart;
+        extern u32 _instrumentstblSegmentRomStart;
+        struct raw16Range done[RAW16_MAX_RANGES];
+        int ndone = 0;
+
+        /* Each tbl segment runs to the end of the ROM; bound the swap range
+         * by that (the real segment is smaller, but base/len are validated
+         * against this anyway). */
+        romdataRaw16Walk((const u8 *)&_sfxctlSegmentRomStart,
+                         (u32)&_sfxtblSegmentRomStart -
+                             (u32)&_sfxctlSegmentRomStart,
+                         (u8 *)&_sfxtblSegmentRomStart,
+                         CART_BASE + romSize -
+                             (u32)&_sfxtblSegmentRomStart,
+                         done, &ndone);
+        romdataRaw16Walk((const u8 *)&_instrumentsctlSegmentRomStart,
+                         (u32)&_instrumentstblSegmentRomStart -
+                             (u32)&_instrumentsctlSegmentRomStart,
+                         (u8 *)&_instrumentstblSegmentRomStart,
+                         CART_BASE + romSize -
+                             (u32)&_instrumentstblSegmentRomStart,
+                         done, &ndone);
+        if (ndone)
+            sysLogPrintf(LOG_INFO, "romdataInit: D230 byte-swapped %d RAW16 "
+                     "wavetable range(s) in place", ndone);
+    }
+    return 0;
+}
+
+/* Mod-loader M3: the base ROM file on disk (the one romdataInit() will
+ * load), resolved WITHOUT loading it: rommod.c hashes it to check the mod's
+ * compat stamp, and main.c calls rommodRequest() before romdataInit().
+ * Same candidate list (romFileCandidates()) and search locations ($S/,
+ * $E/, ./) as romdataInit's file loop below. Fills out with the loc+
+ * candidate form ("$S/ge007.<r>.z64"); pass it through sysResolvePath()
+ * before opening, exactly like romdataInit does. No behaviour change to
+ * romdataInit itself. */
+int romdataResolveBasePath(char *out, size_t n)
+{
+    char listBuf[512];
+    static const char *locs[3] = { "$S/", "$E/", "./" };
+
+    /* D1046: split by hand, not strtok(): this also runs on the mod-drop
+     * worker thread, and glibc's strtok() state is process-wide. */
+    strcpy(listBuf, romFileCandidates());
+    for (char *tok = listBuf, *next; tok && *tok; tok = next) {
+        next = strchr(tok, '|');
+        if (next)
+            *next++ = 0;
+        for (int li = 0; li < 3; li++) {
+            char rel[1024];
+            snprintf(rel, sizeof(rel), "%s%s", locs[li], tok);
+            if (fsExists(sysResolvePath(rel))) {
+                snprintf(out, n, "%s", rel);
+                return 1;
+            }
+        }
     }
     return 0;
 }
@@ -155,8 +662,19 @@ int romdataInit(void)
 {
     char err[128] = "";
     const char *list = romFileCandidates();
+    /* Region of a foreign-region ROM we found (region re-exec guard). */
+    const char *siblingTag = NULL;
     char listBuf[512];
     strcpy(listBuf, list);
+    char firstName[64] = "";   /* D1222: the name the player should use */
+    char rejName[64] = "", rejWhy[160] = "";   /* D1222: first file found but refused */
+    s_userError[0] = 0;
+    {
+        const char *bar = strchr(list, '|');
+        size_t n = bar ? (size_t)(bar - list) : strlen(list);
+        if (n >= sizeof(firstName)) n = sizeof(firstName) - 1;
+        memcpy(firstName, list, n); firstName[n] = 0;
+    }
 
     /* D34: derive the PE image base (any symbol's address with its low 32
      * bits cleared) for the ANIM_DATA_* lvalues. Requires a 4GiB-aligned
@@ -176,31 +694,17 @@ int romdataInit(void)
     }
 
     /* Try each candidate in the data dir, next to the exe, and in the CWD
-     * (the decomp repo ships baserom.<r>.z64 at the repo root). Every path
-     * actually tried is accumulated, because "$S/" and "$E/" expand
-     * differently per platform (Documents on iOS) and the failure message is
-     * the only thing the user has to go on. */
-    s_triedPaths[0] = 0;
-    char *tried = s_triedPaths;
+     * (the decomp repo ships baserom.<r>.z64 at the repo root). */
     for (char *tok = strtok(listBuf, "|"); tok;
          tok = strtok(NULL, "|")) {
         static const char *locs[3] = { "$S/", "$E/", "./" };
         int li;
         FSFile *f = NULL;
+        char romRelPath[1024] = "";   /* locs[li] + tok of the ROM we opened */
 
         for (li = 0; li < 3 && !f; li++) {
-            char pathbuf[1024];
-            const char *resolved;
-            snprintf(pathbuf, sizeof(pathbuf), "%s%s", locs[li], tok);
-            resolved = sysResolvePath(pathbuf);
-            /* "$S/", "$E/" and "./" collapse onto each other on some
-             * platforms, so only list each distinct path once. */
-            if (!strstr(tried, resolved)) {
-                size_t used = strlen(tried);
-                snprintf(tried + used, sizeof(s_triedPaths) - used, "%s%s",
-                         used ? "\n" : "", resolved);
-            }
-            f = fsOpen(resolved, "rb");
+            snprintf(romRelPath, sizeof(romRelPath), "%s%s", locs[li], tok);
+            f = fsOpen(sysResolvePath(romRelPath), "rb");
         }
         if (!f)
             continue;
@@ -214,11 +718,38 @@ int romdataInit(void)
             continue;
         }
 
-        if (romSize < 0x40 || !romHeaderValid(img, err, sizeof(err))) {
+        if (romSize < 0x40) {
+            snprintf(err, sizeof(err), "the file is only %u bytes", (unsigned)romSize);
+        }
+        if (romSize < 0x40 || !romHeaderValid(img, err, sizeof(err)) ||
+            (romSize < GE_CART_BYTES && !crossRegionRomTag(img) &&
+             snprintf(err, sizeof(err), "the file is %u bytes; a complete cart dump is %u "
+                      "(12 MiB) -- truncated or bad dump", (unsigned)romSize, GE_CART_BYTES) > 0)) {
             sysLogPrintf(LOG_WARNING, "romdataInit: %s rejected: %s",
                          tok, err);
+            if (!rejName[0]) {
+                snprintf(rejName, sizeof(rejName), "%s", tok);
+                snprintf(rejWhy, sizeof(rejWhy), "%s", err);
+            }
+            /* Rejected because it is another region's ROM? Remember the
+             * sibling exe instead of dead-ending on "no ROM found". */
+            if (!siblingTag && romSize >= 0x40)
+                siblingTag = crossRegionRomTag(img);
             free(img);
             continue;
+        }
+
+        /* Drop-in ROM support: if the ROM-derived sidecars are missing, run
+         * the bundled frozen converter (ge007-convert) once to generate them.
+         * Without them the game crashes later in
+         * modelPromoteNodeOffsetsToPointers (D179), so abort boot cleanly. */
+        if (!romConvertEnsureSidecars(img, romRelPath)) {
+            snprintf(s_userError, sizeof(s_userError),
+                     "The game found your ROM (%s) but could not convert its assets.\n\n"
+                     "Make sure the game folder is writable (not inside Program Files), "
+                     "then start it again. Details are in data/ge007.log.", tok);
+            free(img);
+            return -1;
         }
 
         /* D50: reserve room for the PC model sidecar image right after the
@@ -228,33 +759,91 @@ int romdataInit(void)
         /* D69: the bg/stan sidecar image is appended right after the model
          * sidecar extension. */
         u32 cgTotal = pccgReserveSize(img);
+        /* Mod-loader M1: the mod ROM (+ its sidecar image) is appended after
+         * the vanilla sidecars; 0 when no --mod was requested. */
+        u32 modTotal = rommodReserveSize();
 
         /* Map at the cart address so absolute asset symbols are live. On
-         * failure both paths fall through to the heap copy below (degraded:
-         * anything that dereferences a cart address directly, rather than via
+         * failure Windows aborts boot with a diagnosis (D179 tail); POSIX
+         * still falls through to the heap copy below (degraded: anything
+         * that dereferences a cart address directly, rather than via
          * romdataGetRom()/the PI shims, will read wrong memory). */
         {
-            u32 maplen = romSize + sideTotal + cgTotal;
+            u32 maplen = romSize + sideTotal + cgTotal + modTotal;
 #if defined(PLATFORM_WINDOWS)
-            void *at = VirtualAlloc((LPVOID)CART_BASE, maplen,
+            void *at = VirtualAlloc((LPVOID)CART_HOST, maplen,
                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (at == (void *)(uintptr_t)CART_BASE)
+            if (at == (void *)CART_HOST)
                 return romdataFinishCartMap(tok, img, sideTotal, cgTotal);
-            if (at)
-                VirtualFree(at, 0, MEM_RELEASE);
-            sysLogPrintf(LOG_WARNING, "romdataInit: could not reserve 0x%08X; "
-                         "using heap copy — direct ROM reads will fail",
-                         CART_BASE);
+            /* D179 tail: the fixed-address map failed. Say exactly why (Win32
+             * error + what already occupies the range) and stop here: the
+             * heap-copy fallback cannot run the game (absolute asset symbols
+             * dereference CART_BASE directly), so continuing only turned
+             * this into an unexplained AV later, in model loading. */
+            {
+                const DWORD gle = GetLastError();
+                MEMORY_BASIC_INFORMATION mbi;
+                if (at)
+                    VirtualFree(at, 0, MEM_RELEASE);
+                sysLogPrintf(LOG_ERROR, "romdataInit: VirtualAlloc(0x%08X, %u "
+                             "bytes) %s (GetLastError=%lu)", CART_BASE, maplen,
+                             at ? "returned a different address" : "failed",
+                             (unsigned long)gle);
+                if (VirtualQuery((LPCVOID)(uintptr_t)CART_BASE, &mbi, sizeof(mbi))) {
+                    sysLogPrintf(LOG_ERROR, "romdataInit: 0x%08X is %s "
+                                 "(allocation base %p, region %p+0x%llx, type 0x%lx)",
+                                 CART_BASE,
+                                 mbi.State == MEM_FREE ? "free (range too small?)" :
+                                 mbi.State == MEM_RESERVE ? "reserved by another allocation" :
+                                 "committed by another allocation",
+                                 mbi.AllocationBase, mbi.BaseAddress,
+                                 (unsigned long long)mbi.RegionSize,
+                                 (unsigned long)mbi.Type);
+                }
+                sysLogPrintf(LOG_ERROR, "romdataInit: the game needs the ROM "
+                             "mapped at 0x%08X and cannot run from a heap copy; "
+                             "aborting boot (something in this process, often "
+                             "an injected overlay/hook DLL, occupies that "
+                             "address)", CART_BASE);
+                snprintf(s_userError, sizeof(s_userError),
+                         "The game could not reserve the memory it needs at start-up.\n\n"
+                         "This is usually an overlay or hook program injecting into games "
+                         "(recording, FPS counters, RGB tools). Close it and start the game "
+                         "again. Details are in data/ge007.log.");
+                free(img);
+                return -1;
+            }
 #else
-            /* Inside the N64 window, which n64memReserve() already took. */
-            void *at = n64memCommit(CART_BASE, maplen);
-            if (at) {
+            /* POSIX: anonymous fixed-address mmap. MAP_FIXED_NOREPLACE (Linux
+             * 4.17+) fails instead of clobbering an existing mapping; where it
+             * is unavailable the plain hint is advisory and the == check below
+             * catches a relocated result. On macOS portAddrInit has already
+             * reserved the whole window, so MAP_FIXED lands inside our range. */
+            int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifndef PLATFORM_MACOS
+#ifdef MAP_FIXED_NOREPLACE
+            flags |= MAP_FIXED_NOREPLACE;
+#elif defined(PLATFORM_MACOS)
+            /* __PAGEZERO ends at CART_BASE in the macOS build, so this range
+             * is deliberately vacant. Darwin has no MAP_FIXED_NOREPLACE and
+             * otherwise treats CART_BASE only as a hint, relocating it. */
+            flags |= MAP_FIXED;
+#endif
+#else
+            flags |= MAP_FIXED;
+#endif
+            void *at = mmap((void *)CART_HOST, maplen,
+                            PROT_READ | PROT_WRITE, flags, -1, 0);
+            int mapErrno = errno;
+            if (at != MAP_FAILED && at == (void *)CART_HOST) {
                 mappedLen = maplen;
                 return romdataFinishCartMap(tok, img, sideTotal, cgTotal);
             }
-            sysLogPrintf(LOG_WARNING, "romdataInit: could not commit cart at "
-                         "window offset 0x%08X; using heap copy, direct ROM "
-                         "reads will fail", CART_BASE);
+            if (at != MAP_FAILED)
+                munmap(at, maplen);
+            sysLogPrintf(LOG_WARNING, "romdataInit: could not map 0x%08X "
+                         "(mmap result=%p errno=%d); using heap copy — direct "
+                         "ROM reads will fail", CART_BASE, at, mapErrno);
 #endif
         }
 
@@ -262,7 +851,38 @@ int romdataInit(void)
         return 0;
     }
 
-    sysLogPrintf(LOG_ERROR, "romdataInit: no ROM found. Tried:\n%s", tried);
+    /* Nothing in this build's region. If the user has a ROM for another
+     * region, hand off to that region's exe (or tell them which one they
+     * need when it is not in the bundle). */
+    if (!siblingTag)
+        siblingTag = siblingTagFromRomOnDisk();
+    char needExe[256] = "";
+    romdataRegionReexec(siblingTag, needExe, sizeof(needExe));
+
+    sysLogPrintf(LOG_ERROR, "romdataInit: no ROM found (tried %s in data/ "
+                 "and exe dir)", list);
+    if (needExe[0])
+        sysLogPrintf(LOG_ERROR, "romdataInit: the ROM on disk is %s; this "
+                     "executable is %s. Run %s instead.",
+                     regionDisplayName(siblingTag),
+                     regionDisplayName(ownRegionTag()), needExe);
+    if (needExe[0])
+        snprintf(s_userError, sizeof(s_userError),
+                 "Your ROM is the %s version, but this is the %s build of the game.\n\n"
+                 "Run %s instead.", regionDisplayName(siblingTag),
+                 regionDisplayName(ownRegionTag()), needExe);
+    else if (rejName[0])
+        snprintf(s_userError, sizeof(s_userError),
+                 "data/%s was found, but it can't be used: %s.\n\n"
+                 "Use an unmodified GoldenEye 007 (%s) dump in .z64 (big-endian) byte order "
+                 "and check its SHA-1 against the README (\"What's a ROM?\").",
+                 rejName, rejWhy, regionDisplayName(ownRegionTag()));
+    else
+        snprintf(s_userError, sizeof(s_userError),
+                 "No GoldenEye 007 ROM was found.\n\n"
+                 "Copy your %s ROM into the game's data folder, named exactly\n"
+                 "data/%s\nthen start the game again (see the README, \"What's a ROM?\").",
+                 regionDisplayName(ownRegionTag()), firstName);
     return -1;
 }
 
@@ -270,9 +890,9 @@ void romdataDestroy(void)
 {
     if (mappedAtCartBase) {
 #if defined(PLATFORM_WINDOWS)
-        VirtualFree((LPVOID)CART_BASE, 0, MEM_RELEASE);
+        VirtualFree((LPVOID)CART_HOST, 0, MEM_RELEASE);
 #else
-        munmap(N64_TO_HOST(CART_BASE), (size_t)mappedLen);
+        munmap((void *)CART_HOST, (size_t)mappedLen);
         mappedLen = 0;
 #endif
         mappedAtCartBase = 0;
@@ -285,7 +905,7 @@ void romdataDestroy(void)
 const u8 *romdataGetRom(void)
 {
     if (mappedAtCartBase)
-        return (const u8 *)N64_TO_HOST(CART_BASE);
+        return (const u8 *)CART_HOST;
     return rom;
 }
 u32       romdataGetRomSize(void) { return romSize; }
@@ -301,9 +921,27 @@ int romdataCartAddrValid(u32 addr, u32 size)
     if (addr < CART_BASE)
         return 0;
     u32 off = addr - CART_BASE;
-    /* D50/D69: the model + bg/stan sidecar images extend the valid cart
-     * region (concatenated: ROM, then pcmodels, then pccg). */
-    return off + size <= romSize + pcmodelsTotalSize() + pccgTotalSize();
+    /* D50/D69/mod-loader: the model + bg/stan sidecar images (and, with a
+     * mod active, the mod ROM + its sidecar image) extend the valid cart
+     * region (concatenated: ROM, pcmodels, pccg, mod). */
+    return off + size <= romSize + pcmodelsTotalSize() + pccgTotalSize() +
+                           rommodCartExtent();   /* D1041: boot mod region + swap arena */
+}
+
+/* D573: see portaddr.h. DRAM views first (the common case), then the cart
+ * image; widened before the subtraction so a pointer above 4 GiB can never
+ * truncate into a window. */
+int portAddrIsMapped(const void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    if (v - (uintptr_t)PORT_DRAM_V1_BASE < (uintptr_t)PORT_DRAM_SIZE)
+        return 1;
+    if (v - (uintptr_t)PORT_DRAM_K0_BASE < (uintptr_t)PORT_DRAM_SIZE)
+        return 1;
+    if (mappedAtCartBase && v - (uintptr_t)CART_HOST < /* D957 R14: host base, not N64 base */
+            (uintptr_t)romSize + pcmodelsTotalSize() + pccgTotalSize())
+        return 1;
+    return 0;
 }
 
 const void *romdataMapVa(u32 va)
@@ -430,8 +1068,11 @@ void romdataFixupMusicSeqTable(u8 *blob, u32 blobSize)
     u32 count = *(const u16 *)(blob + 0);
     u32 maxEntries = (blobSize - 4) / 8;
     if (count > maxEntries) {
-        sysLogPrintf(LOG_ERROR,
-                     "romdataFixupMusicSeqTable: seqCount %u exceeds blob capacity %u",
+        /* Expected, not an error: music.c first decodes a 0x10-byte header
+         * probe (capacity 1) before re-copying the full table and calling
+         * again. Log at NOTE so it isn't mistaken for broken music data. */
+        sysLogPrintf(LOG_NOTE,
+                     "romdataFixupMusicSeqTable: partial decode, seqCount %u > capacity %u (full table follows)",
                      count, maxEntries);
         count = maxEntries;
     }
@@ -793,6 +1434,20 @@ static void afFixupEnvelope(struct afCtx *c, u32 o)
         afWr32(c, n + 4 * i, afRd32(c, o + 4 * i));
     c->dst[n + 12] = c->src[o + 12]; /* u8 volumes: identity */
     c->dst[n + 13] = c->src[o + 13];
+    /* D202/M-65 diag (temporary): decayTime == -1 is what sets
+     * SOUND_FLAG_LOOPED, and a looped sound never releases its voice on its
+     * own. Print the SOURCE ROM bytes so genuine data can be told from a
+     * conversion artifact. Remove once root-caused. */
+    if (getenv("GE_KEYMAPDUMP")) {
+        sysLogPrintf(LOG_NOTE,
+            "ENVSRC src@0x%06X -> img@0x%06X : raw=%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X "
+            "attack=%d decay=%d release=%d",
+            o, n,
+            c->src[o], c->src[o+1], c->src[o+2], c->src[o+3],
+            c->src[o+4], c->src[o+5], c->src[o+6], c->src[o+7],
+            c->src[o+8], c->src[o+9], c->src[o+10], c->src[o+11],
+            (int)afRd32(c, o), (int)afRd32(c, o + 4), (int)afRd32(c, o + 8));
+    }
 }
 
 static void afFixupWaveTable(struct afCtx *c, u32 o)
@@ -860,6 +1515,16 @@ static void afFixupSound(struct afCtx *c, u32 o)
             if (c->write) {
                 c->newOff[km] = kn;
                 memcpy(c->dst + kn, c->src + km, 6); /* ALKeyMap: all u8 */
+                /* D202/M-65 diag (temporary): print the SOURCE ROM bytes of
+                 * every ALKeyMap, so "the game sees zeros" can be separated
+                 * from "the ROM holds zeros". Remove once root-caused. */
+                if (getenv("GE_KEYMAPDUMP")) {
+                    sysLogPrintf(LOG_NOTE,
+                        "KEYMAP src@0x%06X -> img@0x%06X : velMin=%u velMax=%u "
+                        "keyMin=%u keyMax=0x%02X keyBase=%u detune=%d",
+                        km, kn, c->src[km], c->src[km + 1], c->src[km + 2],
+                        c->src[km + 3], c->src[km + 4], (int)(s8)c->src[km + 5]);
+                }
             }
         }
     }
@@ -895,6 +1560,20 @@ static void afFixupInst(struct afCtx *c, u32 o)
 
     for (u32 i = 0; i < (u32)scount; i++) { /* children first */
         u32 soff = afRd32(c, o + 16 + 4 * i);
+        /* D202/M-65 diag (temporary): dump the SOURCE bank tree per
+         * soundIndex -- instArray[0]->soundArray[i] is exactly how snd.c
+         * resolves a soundIndex. decayTime == -1 is what makes a sound
+         * SOUND_FLAG_LOOPED (and therefore un-releasable without an owner),
+         * so this says whether that flag is genuine ROM data for a given
+         * index or a conversion artifact. Remove once root-caused. */
+        if (getenv("GE_BANKDUMP") && soff && soff + 12 <= c->srcSize) {
+            u32 env = afRd32(c, soff);
+            u32 km  = afRd32(c, soff + 4);
+            sysLogPrintf(LOG_NOTE,
+                "BANKSRC inst@0x%06X soundIndex=%u sound@0x%06X env@0x%06X km@0x%06X decay=%d",
+                o, i, soff, env, km,
+                (env && env + 8 <= c->srcSize) ? (int)afRd32(c, env + 4) : 0);
+        }
         if (soff)
             afFixupSound(c, soff);
     }

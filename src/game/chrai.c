@@ -1,7 +1,7 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include "chrai.h"
+#ifdef PORT
+#include "drawdistgameplay.h"
+#endif
 #include "bg.h"
 #include "bgfog.h"
 #include "bondinv.h"
@@ -36,8 +36,14 @@
 #include <random.h>
 #include <snd.h>
 #include <ultra64.h>
+#if defined(PORT)
+#include "portaddr.h"
+#else
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #ifdef PORT
 #include <stdlib.h>
+#include "envflag.h"
 #endif
 
 // hack? used to match as called with 2 args, but decompiled code takes 1
@@ -684,6 +690,13 @@ s32 chraiitemsize(u8 *AIList, s32 offset)
             return sizeof(AiObjectRocketLaunchRecord);
         case AI_PRINT:
         {
+            /* D310: for GLOBAL lists the PRINT record is really 1 byte (the
+             * macro discards its string at list-build time) and this NUL-scan
+             * mis-skips into later records -- see d310ItemSize() below, which
+             * applies the 1-byte size on PORT for global lists only. LOCAL
+             * (level-setup) lists embed a NUL-terminated string after the
+             * command byte, so the scan is correct for them and must stay.
+             * This function itself is left byte-identical to the decomp. */
             s32 pos = offset + 1;
             while (AIList[pos] != 0)
             {
@@ -698,6 +711,37 @@ s32 chraiitemsize(u8 *AIList, s32 offset)
             return 1;
     }
 }
+
+#ifdef PORT
+/* D310 / RULE-2-SIGNOFF (2026-09-18, grant: "I want to proceed with your
+ * implementation plan here"): AI_PRINT records differ by list origin.
+ * Global lists (g_GlobalAILists, macro-built in chraidata.c) discard the
+ * PRINT string at build time -> the record is 1 byte and chraiitemsize's
+ * NUL-scan mis-skips ~20 bytes into later records: m_RunToBondPersistent's
+ * "no go!" lands on 00 00 (phantom GotoNext(0) -> label-not-found -> PC
+ * restart -> infinite spin, D309's Caverns->intro freeze) and its "wait"
+ * lands on arg bytes reading Label+EndList (ai() returns without saving the
+ * offset -> Stop re-issued every tick -> guards stand still forever).
+ * Level-local lists (g_CurrentSetup.ailists) embed a NUL-terminated string
+ * after the command byte (e.g. AD 'D' '\n' 00 in Caverns' Trevelyan list),
+ * so the NUL-scan is CORRECT for them -- sizing those at 1 lands mid-string
+ * and corrupts execution (Trevelyan ran circles with glitched anims when a
+ * uniform 1-byte size was tried, live-observed 2026-09-18). Use this
+ * instead of chraiitemsize at AI record-walk sites; it applies the 1-byte
+ * size only for lists confirmed global via chraiGetAIListID. Full-list
+ * decode of m_RunToBondPersistent with the fix walks clean to EndList and
+ * matches chraidata.c line-for-line. Same-engine precedent: PD removed
+ * PRINT and reassigned slot 0xAD (aiChrCopyProperties). See findings D310. */
+static s32 d310ItemSize(u8 *AIList, s32 offset, bool isGlobalAIList)
+{
+    if (isGlobalAIList && AIList[offset] == AI_PRINT)
+    {
+        return 1;
+    }
+
+    return chraiitemsize(AIList, offset);
+}
+#endif
 
 /**
  * Get ID of AIList
@@ -742,8 +786,13 @@ s32 chraiGoToLabel(AIRecord *AIList, s32 Offset, u8 LabelNum)
 {
     s32   listID;
     char *debAIListTypeString;
-    bool  isGlobalAIList;
+    bool  isGlobalAIList = FALSE;
 
+#ifdef PORT
+    /* D310: the record walk below must size PRINT per list origin (global =
+     * 1 byte, local = embedded string); resolve it once up front. */
+    (void)chraiGetAIListID(AIList, &isGlobalAIList);
+#endif
     for (;;)
     {
         if (AIList[Offset].cmd == AI_Label)
@@ -772,7 +821,11 @@ s32 chraiGoToLabel(AIRecord *AIList, s32 Offset, u8 LabelNum)
             return 0;
         }
 
+#ifdef PORT
+        Offset += d310ItemSize((u8 *)AIList, Offset, isGlobalAIList);
+#else
         Offset += chraiitemsize(AIList, Offset);
+#endif
     }
 }
 
@@ -1090,7 +1143,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     {
                         zero = 0; // debug value maybe?
                         /* D32/D33: table holds s32 offsets; cast at use site. */
-                        modelSetAnimation(AircraftEntityp->model, (ModelAnimation *)N64_TO_HOST(animation_table_ptrs2[anim_id]), zero, startframe, 0.5f, (s32)ai->INTERPOL_TIME60);
+                        modelSetAnimation(AircraftEntityp->model, PORT_N64PTR(ModelAnimation, animation_table_ptrs2[anim_id]), zero, startframe, 0.5f, (s32)ai->INTERPOL_TIME60);
                         if (endframe >= 0)
                         {
                             modelSetAnimEndFrame(AircraftEntityp->model, endframe);
@@ -1158,6 +1211,33 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     AiIFChrDoesNotExistRecord *ai  = AiListp + Offset;
                     ChrRecord                 *chr = chrFindById(ChrEntityp, ai->CHR_NUM);
 
+#ifdef PORT
+                    /* D1193: Game.BodiesStay keeps a corpse past the original's
+                     * removal time (chraction.c chrlvTickDead), but level scripts
+                     * wait for that removal (Cradle's ending spawns the hanging
+                     * Trevelyan only once chr 0 is gone). A script asking about
+                     * such a body gets the original answer, and the body is
+                     * removed now, as the original already had it. Off = the
+                     * original test. */
+                    {
+                        extern s32 portBodiesStay;
+                        if (portBodiesStay && chr && chr->model && chr->actiontype == ACT_DEAD &&
+                            chr->act_init.padding[0] >= CHRLV_TICK_DEAD_CHECK)
+                        {
+                            /* D1206: detach the body from its id instead of
+                             * removing it. Removing it here deleted every corpse
+                             * a script polls (Cradle's respawn checks), so
+                             * "Bodies stay" stopped working. Renumbered past the
+                             * setup ids and the +10000 clone ids, the body stays
+                             * drawn while the script, and any chr it spawns with
+                             * that id, see the id free, as in the original. */
+                            extern void portBodiesStayDetached(s32 oldnum);
+                            portBodiesStayDetached(chr->chrnum);
+                            chr->chrnum = (s16)(30000 + (chr - g_ChrSlots));
+                            chr = NULL;
+                        }
+                    }
+#endif
                     if (!chr || !chr->model)
                     {
                         Offset = chraiGoToLabel(AiListp, Offset, ai->GOTOLABEL);
@@ -1666,7 +1746,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 {
                     AiStartPatrolRecord *ai   = AiListp + Offset;
                     PathRecord          *path = pathFindById(ai->PATH_NUM);
-                    if_actor_able_set_on_path(ChrEntityp, (struct patrol_path *)path);
+                    if_actor_able_set_on_path(ChrEntityp, path);
                     Offset += sizeof(AiStartPatrolRecord);
                     break;
                 }
@@ -1830,7 +1910,11 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 case AI_IFImOnScreen:
                 {
                     AiIFImOnScreenRecord *ai = AiListp + Offset;
+#ifdef PORT
+                    if (portPropGameplayOnScreen(ChrEntityp->prop)) /* D466: authored-distance on-screen */
+#else
                     if ((ChrEntityp->prop->flags & PROPFLAG_ONSCREEN))
+#endif
                     {
                         Offset = chraiGoToLabel(AiListp, Offset, ai->GOTOLABEL);
                     }
@@ -1844,7 +1928,11 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 {
                     AiIFMyRoomIsOnScreenRecord *ai = AiListp + Offset;
 
+#ifdef PORT
+                    if (portRoomGameplayVisible(getTileRoom(ChrEntityp->prop->stan))) /* D466: authored-distance room set */
+#else
                     if (getROOMID_isRendered(getTileRoom(ChrEntityp->prop->stan))) // embedded func to match, must be s32 not u8
+#endif
                     {
                         Offset = chraiGoToLabel(AiListp, Offset, ai->GOTOLABEL);
                     }
@@ -3303,6 +3391,12 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 }
                 case AI_PRINT:
                 {
+#ifdef PORT
+                    bool d310global = FALSE;
+
+                    /* D310: size the PRINT per list origin (see d310ItemSize). */
+                    (void)chraiGetAIListID(AiListp, &d310global);
+#endif
     #ifdef ENABLE_LOG
                     AIRecord *ai = AiListp + Offset;
                     osSyncPrintf("AI_PRINT: %s\n", ai->val);
@@ -3317,7 +3411,11 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     }
         #endif
     #endif
+#ifdef PORT
+                    Offset += d310ItemSize(AiListp, Offset, d310global);
+#else
                     Offset += chraiitemsize(AiListp, Offset);
+#endif
                     break;
                 }
                 case AI_MyTimerStart:
@@ -4019,7 +4117,17 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 {
                     AiIFBondYPosLessThanRecord *ai      = AiListp + Offset;
                     f32                         bondpos = (s16)ntohs(ai->Y_POS);
+#ifdef GE_ONLINE
+                    /* D1061 (D1054 piece 3): the stage-script "Bond"
+                     * reference is the canonical Bond (player 0) in 
+                     * co-op -- the script is authored single-player and
+                     * g_CurrentPlayer here is the render pass's player,
+                     * which would flip the test between the two 
+                     * players every viewport pass. */
+                    if (g_playerPointers[0]->prop->pos.y < bondpos)
+#else
                     if (getCurrentPlayerProp()->pos.y < bondpos)
+#endif
                     {
                         Offset = chraiGoToLabel(AiListp, Offset, ai->GOTOLABEL);
                     }

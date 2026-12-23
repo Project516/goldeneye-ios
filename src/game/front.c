@@ -1,6 +1,3 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <os_extension.h>
 #include <assets/oddtextures.h>
 #include "assets/image_externs.h"
@@ -41,6 +38,9 @@
 #include "assets/obseg/text/LtitleE.h"
 #include "matrixmath.h"
 #include "bg.h"
+#if defined(PORT)
+#include "rommod.h"   /* mod-loader M1: capacity-class texture cap */
+#endif
 #ifdef PORT
 #include <stdio.h>
 #include "romdata.h" /* D178: briefing-segment byte-order fixup */
@@ -52,6 +52,16 @@
 #include "ob.h"
 #include "gbi_extension.h"
 #include "model.h"
+#ifdef PORT
+#include "hudaspect.h"   /* D335 front-end pillarbox under native widescreen */
+#include "portaddr.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1072 H6 / D1091: the co-op report */
+#endif
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 
 
 /**
@@ -575,6 +585,23 @@ struct mp_stage_setup multi_stage_setups[] = {
   //{getStringID(LTITLE, TITLE_STR_138_DEPOT), getStringID(LTITLE, TITLE_STR_138_DEPOT), IMG_MP_DEPOT, LEVELID_DEPOT, SP_LEVEL_DEPOT, 1, 4}, //depot (xbla setup)
 };
 
+#ifdef PORT
+/* D979: the MP maps the cartridge leaves commented out above. Game.CutContent
+ * restores them on the stage-select screen via port/src/mpstages.c (the table
+ * above stays the vanilla 12 entries; the port's registry is vanilla + the
+ * set below). Statue and Cradle first -- the two the dev comments mark
+ * "works". */
+struct mp_stage_setup port_cut_stage_setups[] = {
+    {getStringID(LTITLE, TITLE_STR_178_STAT), getStringID(LTITLE, TITLE_STR_179_STAT2), IMG_MP_STATUE, LEVELID_STATUE, SP_LEVEL_STATUE, 1, 2},
+    {getStringID(LTITLE, TITLE_STR_180_CRAD), getStringID(LTITLE, TITLE_STR_181_CRADLE2), IMG_MP_CRADLE, LEVELID_CRADLE, SP_LEVEL_CRADLE, 1, 2}
+};
+
+const s32 port_cut_stage_count = 2;
+
+#include "mpstages.h"
+#define multi_stage_setups (mpStagesTable())
+#endif
+
 s32 num_chars_selectable_mp = 8;
 
 #ifdef BUGFIX_R0
@@ -957,6 +984,10 @@ Gfx *constructor_menu12_mpstage(Gfx *DL);
 Gfx *constructor_menu13_mpscenario(Gfx *DL);
 Gfx *constructor_menu14_mpteams(Gfx *DL);
 Gfx *constructor_menu15_cheat(Gfx *DL);
+#ifdef PORT
+#include "frontoptions.h"   /* optionsFileSelectLabel: file-select "PC Options" entry */
+#include "envflag.h"
+#endif
 Gfx *constructor_menu16_nocontrollers(Gfx *DL);
 Gfx *constructor_menu17_switchscreens(Gfx *DL);
 Gfx *constructor_menu18_displaycast(Gfx *DL);
@@ -965,8 +996,6 @@ void disable_all_switches(Model *arg0);
 void set_item_visibility_in_objinstance(Model* objinstance, s32 item, s32 mode);
 void set_cursor_to_stage_solo(LEVEL_SOLO_SEQUENCE level);
 #ifdef PORT
-/* arg6/arg7 are the font tables. Declaring them s32 truncated real pointers
- * on the way to textRender. */
 Gfx *display_aligned_white_text_to_screen(Gfx *dl, s32 arg1, s32 arg2, s32 halign, s32 valign, u8 *arg5, struct fontchar *arg6, struct font *arg7);
 #else
 Gfx *display_aligned_white_text_to_screen(Gfx *dl, s32 arg1, s32 arg2, s32 halign, s32 valign, u8 *arg5, s32 arg6, s32 arg7);
@@ -977,7 +1006,11 @@ void set_cursor_pos_difficulty(int difficulty);
 // end forward declarations.
 
 
+#ifdef PORT
+Gfx *frontPrintText(Gfx *gdl, s32 *x, s32 *y, s8 *text, struct fontchar *second_font_table, struct font *first_font_table, s32 arg6, s32 view_x, s32 view_y, s32 arg9, s32 arga)
+#else
 Gfx *frontPrintText(Gfx *gdl, s32 *x, s32 *y, s8 *text, s32 second_font_table, s32 first_font_table, s32 arg6, s32 view_x, s32 view_y, s32 arg9, s32 arga)
+#endif
 {
     if (j_text_trigger != 0)
     {
@@ -986,8 +1019,8 @@ Gfx *frontPrintText(Gfx *gdl, s32 *x, s32 *y, s8 *text, s32 second_font_table, s
             x,
             y,
             text,
-            second_font_table,
-            first_font_table,
+            PORT_N64PTR(struct fontchar, second_font_table),
+            PORT_N64PTR(struct font, first_font_table),
             arg6,
             (textglowR.r << 0x18) | (textglowG.r << 0x10) | (textglowB.r << 8) | textglowA.r,
             view_x,
@@ -1002,8 +1035,8 @@ Gfx *frontPrintText(Gfx *gdl, s32 *x, s32 *y, s8 *text, s32 second_font_table, s
             x,
             y,
             text,
-            second_font_table,
-            first_font_table,
+            PORT_N64PTR(struct fontchar, second_font_table),
+            PORT_N64PTR(struct font, first_font_table),
             arg6,
             view_x,
             view_y,
@@ -1148,7 +1181,11 @@ s32 frontCheckIfCheatIsUnlocked(s32 cheat)
 }
 
 
+#ifdef PORT
+u16 *frontGetPlayersFavoriteWeaponInHand(int player,int hand) {
+#else
 int frontGetPlayersFavoriteWeaponInHand(int player,int hand) {
+#endif
     return get_ptr_long_watch_text_for_item(array_favweapon[player][hand]);
 }
 
@@ -1406,6 +1443,53 @@ u32 frontCheckCursorOnNextTab(void)
     return FALSE;
 }
 
+#ifdef PORT
+/* D979: the MP stage-select screen leaves its NEXT tab slot unused (only
+ * the PREVIOUS tab is drawn, and both tab actions return to the MP options
+ * screen). When the stage grid pages (Game.CutContent) we draw a real,
+ * clickable "NEXT" tab in that slot as the pager control. */
+Gfx* frontAddNextTabMoreText(Gfx* DL)
+{
+    s32 v;
+    s32 h;
+
+    s32 textWidth;
+    s32 textHeight;
+
+    g_textPtrTAB2 = "NEXT";
+    setTextSpacingInverted(TRUE);
+    textHeight = 0;
+    textWidth = 0;
+    //text is sideways so textWidth and textHeight are flipped
+    textMeasure(&textWidth, &textHeight, g_textPtrTAB2, ptrFontBankGothicChars, ptrFontBankGothic, 0);
+    /* D979: the MP stage screen's only unused tab slot is the TOP (START)
+     * shape (v 40-130.5); it is NOT the middle NEXT shape. Align the text
+     * to the START-tab geometry, the same way PREVIOUS uses PREVTAB_*.
+     * nextLabelHShift is a maintainer by-eye tuning knob that nudges the
+     * label horizontally so it lines up with PREVIOUS: h (the label's
+     * screen-x in the 390-411 tab column) is TABS_RIGHT_EDGE - textWidth/2
+     * MINUS this knob, so a POSITIVE value moves the label LEFT (toward
+     * 390) and a negative one moves it right. 0 = the clean START-tab
+     * baseline. */
+    const s32 nextLabelHShift = 6;
+    v = STARTTAB_TEXT_TOP;
+    h = TABS_RIGHT_EDGE - (textWidth / 2) - nextLabelHShift;
+
+    if (tab_next_highlight != 0)
+    {
+        DL = microcode_constructor_related_to_menus(DL, (h - textWidth) + 1, STARTTAB_TEXT_TOP, h, STARTTAB_TEXT_BOTTOM, 50);
+    }
+
+    setTextOrientation(ROT_90CW);
+
+    v = STARTTAB_TEXT_HALF - (textHeight / 2);
+    DL = textRender(DL, &v, &h, g_textPtrTAB2, ptrFontBankGothicChars, ptrFontBankGothic, 0xFF, viGetY(), viGetX(), 0, 0);
+    setTextOrientation(ROT_NORMAL);
+    setTextSpacingInverted(FALSE);
+    return DL;
+}
+#endif
+
 
 
 //********************************************************************************************************
@@ -1415,39 +1499,17 @@ u32 frontCheckCursorOnNextTab(void)
 //********************************************************************************************************
 //LEGAL SCREEN
 //********************************************************************************************************
-#ifdef PORT
-/* TEMP D63: log each intro-menu init that reuses ptr_logo_and_walletbond_DL,
- * with the word at base+0x200 (the gun-barrel sub-DL slot) before/after. */
-static void d63MenuProbe(const char *menu)
-{
-    if (!getenv("GE_D63") || !ptr_logo_and_walletbond_DL) return;
-    u32 before = *(u32 *)(ptr_logo_and_walletbond_DL + 0x200);
-    osSyncPrintf("D63 menu init %s: base=%p word@+0x200 before=%08x\n", menu, (void *)ptr_logo_and_walletbond_DL, before);
-}
-static void d63MenuProbeAfter(const char *menu)
-{
-    if (!getenv("GE_D63") || !ptr_logo_and_walletbond_DL) return;
-    u32 after = *(u32 *)(ptr_logo_and_walletbond_DL + 0x200);
-    osSyncPrintf("D63 menu init %s: word@+0x200 after=%08x\n", menu, after);
-}
-#endif
 
 void init_menu00_legalscreen(void)
 {
     s32 padding;
     struct coord3d pos;
 
-#ifdef PORT
-    d63MenuProbe("legalscreen");
-#endif
     musicTrack1Stop();
     maybe_is_in_menu = TRUE;
     g_MenuTimer = 0;
     pos = legalpage_pos;
     load_object_fill_header(PitemZ_entries[PROP_LEGALPAGE].header, PitemZ_entries[PROP_LEGALPAGE].filename, ptr_logo_and_walletbond_DL, 0x3c000, 0);
-#ifdef PORT
-    d63MenuProbeAfter("legalscreen");
-#endif
     modelCalculateRwDataLen(PitemZ_entries[PROP_LEGALPAGE].header);
 
     logoinst = modelmgrInstantiateModel(PitemZ_entries[PROP_LEGALPAGE].header);
@@ -1533,7 +1595,7 @@ Gfx *display_aligned_white_text_to_screen(Gfx *dl, s32 arg1, s32 arg2, s32 halig
     x = arg1 - ((s32) (halign * sp48) / 2);
     y = arg2 - ((s32) (valign * sp4C) / 2);
 
-    return textRender(dl, &x, &y, text, arg6, arg7, -1, viGetX(), viGetY(), 0, 0);
+    return textRender(dl, &x, &y, text, PORT_N64PTR(struct fontchar, arg6), PORT_N64PTR(struct font, arg7), -1, viGetX(), viGetY(), 0, 0);
 }
 
 
@@ -1659,13 +1721,7 @@ void init_menu01_nintendo(void)
 
     g_MenuTimer = 0;
     pos = nintendologo_pos;
-#ifdef PORT
-    d63MenuProbe("nintendologo");
-#endif
     load_object_fill_header(PitemZ_entries[PROP_NINTENDOLOGO].header, PitemZ_entries[PROP_NINTENDOLOGO].filename, ptr_logo_and_walletbond_DL, 0x3c000, 0);
-#ifdef PORT
-    d63MenuProbeAfter("nintendologo");
-#endif
     modelCalculateRwDataLen(PitemZ_entries[PROP_NINTENDOLOGO].header);
     logoinst = modelmgrInstantiateModel(PitemZ_entries[PROP_NINTENDOLOGO].header);
     modelSetScale(logoinst, 1.0f);
@@ -1846,13 +1902,7 @@ Gfx *constructor_menu01_nintendo(Gfx *DL)
 */
 void init_menu02_rarelogo(void)
 {
-#ifdef PORT
-    d63MenuProbe("rarelogo");
-#endif
     setupRarewareLogoData(ptr_logo_and_walletbond_DL, 0x78000);
-#ifdef PORT
-    d63MenuProbeAfter("rarelogo");
-#endif
     sndPlaySfx(g_musicSfxBufferPtr, RARELOGO_SFX, 0);
 }
 
@@ -1898,9 +1948,6 @@ Gfx * constructor_menu02_rareware(Gfx * DL) {
 //GUNBARREL
 //********************************************************************************************************
 void init_menu03_gunbarrel(void) {
-#ifdef PORT
-    d63MenuProbe("gunbarrel");
-#endif
     initializeGunBarrelIntro(ptr_logo_and_walletbond_DL, 0x78000);
     musicTrack1Play(M_INTRO);
     maybe_is_in_menu = TRUE;
@@ -1945,13 +1992,7 @@ void init_menu04_goldeneyelogo(void)
 
     g_MenuTimer = 0;
     pos = goldeneyelogo_pos;
-#ifdef PORT
-    d63MenuProbe("goldeneyelogo");
-#endif
     load_object_fill_header(PitemZ_entries[PROP_GOLDENEYELOGO].header, PitemZ_entries[PROP_GOLDENEYELOGO].filename, ptr_logo_and_walletbond_DL, 0x3c000, 0);
-#ifdef PORT
-    d63MenuProbeAfter("goldeneyelogo");
-#endif
     modelCalculateRwDataLen(PitemZ_entries[PROP_GOLDENEYELOGO].header);
     logoinst = modelmgrInstantiateModel(PitemZ_entries[PROP_GOLDENEYELOGO].header);
     #ifdef DEBUG
@@ -2186,7 +2227,7 @@ void load_walletbond(void)
             b = (struct ModelNode *)mnode;
             srecord = b->Data;
 
-            arg0 = (s32)srecord->BaseAddr + ((s32)srecord->Primary & 0xffffff);
+            arg0 = PORT_N64PTR(Gfx, (s32)srecord->BaseAddr + ((s32)srecord->Primary & 0xffffff));
             bgApplyDynamicCCRMLUT(arg0, NULL, CCRMLUT_WALLETBOND);
         }
     }
@@ -2217,9 +2258,13 @@ void init_menu05_fileselect(void)
 {
     s32 size = 0x6e000;
 #ifdef PORT
-    /* ptr_logo_and_walletbond_DL is a real buffer pointer; (s32) drops its
-     * high half. The addend is a plain byte offset. */
-    Gfx* DL = (Gfx *)(ptr_logo_and_walletbond_DL + (4096*10));
+    /* File-select folders (M-201): the PC wallet model is 0x1664C bytes and
+     * loads at the start of this buffer with a 0x17000 reservation (D45, see
+     * load_walletbond), not N64's 0xA000. Scratch placed after it at the N64
+     * offset 4096*10 landed INSIDE the wallet model, corrupting the folder
+     * body/photo geometry once written. Same N64 budget: 0x85000 - 0x17000
+     * == 0x78000 - 0xA000 == 0x6e000. Layout-only. */
+    Gfx* DL = (Gfx *)(ptr_logo_and_walletbond_DL + 0x17000);
 #else
     Gfx* DL = (s32)(ptr_logo_and_walletbond_DL) + (s32)(4096*10);
 #endif
@@ -2410,6 +2455,18 @@ s32 interface_menu05_fileselect(void)
             f32 xmin;
             f32 ymax;
             f32 ymin;
+#ifdef PORT
+            /* D221: projectRectCornersTo2D takes {min,max} coord2d pairs and
+             * the original N64 binary received them with the max adjacent to
+             * the min in memory. The decompilation flattened that into four
+             * separate f32s, so on PC (declaration-order locals) arg1->f[1]/
+             * arg2->f[1] read ymax/garbage instead of xmax/ymax -- the file-
+             * select hit band collapsed to a thin strip at the bottom edge of
+             * each wallet (sometimes NaN). Pass explicit pairs: identical
+             * values to what the N64 binary used, layout-independent. */
+            struct coord2d xminmax;
+            struct coord2d yminmax;
+#endif
 
             struct rectbbox folderbbox;
 
@@ -2417,7 +2474,15 @@ s32 interface_menu05_fileselect(void)
             DIFFICULTY highestdifficulty;
 
             modelGetXYExtents(walletinst[foldernum], &xmax, &xmin, &ymax, &ymin);
+#ifdef PORT
+            xminmax.f[0] = xmin;
+            xminmax.f[1] = xmax;
+            yminmax.f[0] = ymin;
+            yminmax.f[1] = ymax;
+            projectRectCornersTo2D(&folderpositions_camspace[foldernum], &xminmax, &yminmax, &folderbbox.right, &folderbbox.left);
+#else
             projectRectCornersTo2D(&folderpositions_camspace[foldernum], &xmin, &ymin, &folderbbox.right, &folderbbox.left);
+#endif
 
             if ((folderbbox.right <= cursor_h_pos)
                 && (cursor_h_pos <= folderbbox.left)
@@ -2612,8 +2677,20 @@ Gfx *constructor_menu05_fileselect(Gfx *DL)
 
     for (foldernum = FOLDER1; foldernum < MAX_FOLDER_COUNT; foldernum++)
     {
+#ifdef PORT
+        // D295/M-148: decomp sizes are too small for what this code writes.
+        // difficultytext[4]: "00 Agent\n" is 9 bytes incl. NUL, "Secret Agent\n"
+        // 14 — the overflow ran into textpos.p[0], and a y>=0x80 re-store injected
+        // a high-bit byte into textRender -> JPN glyph path -> NULL deref (issue #87).
+        // missiontext[18]: verified worst case is ~14 ("Mission 9.iv\n"); widened to
+        // the same size defensively per D8 policy, not from a verified worst-case.
+        // Pure local stack scratch, zero ABI role; N64 build keeps decomp sizes.
+        char difficultytext[32]; // spD0 (decomp: [4])
+        char missiontext[32];    // spBC (decomp: [18]): "Mission <chapter>.<part>\n"
+#else
         char difficultytext[4]; // spD0
         char missiontext[18];   // spBC: "Mission <chapter>.<part>\n"
+#endif
         s32 padding3;
         struct coord3d * folderworldpos;
 
@@ -2749,7 +2826,14 @@ Gfx *constructor_menu05_fileselect(Gfx *DL)
         textMeasure(&textsize.p[1], &textsize.p[0], langp, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
         textpos.p[0] = 285 - (textsize.p[1] / 2);
+#ifdef PORT
+        /* D343 (user sign-off 2026-09-27): Copy/Erase shift left to make room
+         * for "PC Options" at the right end of the bar (N64: 247/225/357/335).
+         * D399: whole row shifted a further 15px left (user: "a bit cramped"). */
+        textpos.p[1] = 207;
+#else
         textpos.p[1] = 247;
+#endif
 
         DL = textRender(DL, &textpos.p[1], &textpos.p[0], langp, ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
         folder_option_COPY_bound.right = (f32) (textsize.p[0] + textpos.p[1]);
@@ -2761,14 +2845,28 @@ Gfx *constructor_menu05_fileselect(Gfx *DL)
 
         textMeasure(&textsize.p[1], &textsize.p[0], langp, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
+#ifdef PORT
+        textpos.p[1] = 289;   /* D343: see Copy above; D399: -15 row shift */
+#else
         textpos.p[1] = 357;
+#endif
         textpos.p[0] = 285 - (textsize.p[1] / 2);
 
         DL = textRender(DL, &textpos.p[1], &textpos.p[0], langp, ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
 
         folder_option_ERASE_bound.right = (f32) (textsize.p[0] + textpos.p[1]);
 
+#ifdef PORT
+        /* D343: "PC Options" at the right end of this bar; a click enters
+         * the F10 overlay over file select. Logic: port/src/frontoptions.c. */
+        DL = optionsFileSelectLabel(DL);
+#endif
+
+#ifdef PORT
+        copypos.f[0] = 185.0f;   /* D343; D399: -15 row shift */
+#else
         copypos.f[0] = 225.0f;
+#endif
         copypos.f[1] = 285.0f;
 
         copyhalfsize.f[0] = (f32) (mainfolderimages + IMG_COPY)->width * 0.5f;
@@ -2781,7 +2879,11 @@ Gfx *constructor_menu05_fileselect(Gfx *DL)
         folder_option_COPY_bound.up = copypos.f[1] - copyhalfsize.f[1];
         folder_option_COPY_bound.down = copypos.f[1] + copyhalfsize.f[1];
 
+#ifdef PORT
+        erasepos.f[0] = 267.0f;  /* D343; D399: -15 row shift */
+#else
         erasepos.f[0] = 335.0f;
+#endif
         erasepos.f[1] = 285.0f;
 
         erasehalfsize.f[0] = (mainfolderimages + IMG_DEL)->width * 0.5f;
@@ -2794,7 +2896,11 @@ Gfx *constructor_menu05_fileselect(Gfx *DL)
         folder_option_ERASE_bound.up = (f32) (erasepos.f[1] - erasehalfsize.f[1]);
         folder_option_ERASE_bound.down = (f32) (erasepos.f[1] + erasehalfsize.f[1]);
 
+#ifdef PORT
+        selectpos.f[0] = 95.0f;  /* D399: row shift -15 (was 110) */
+#else
         selectpos.f[0] = 110.0f;
+#endif
         selectpos.f[1] = 285.0f;
 
         selecthalfsize.f[0] = (mainfolderimages + IMG_SEL)->width * 0.5f;
@@ -3448,6 +3554,13 @@ Gfx *constructor_menu07_missionsel(Gfx *DL)
 
     DL = frontAddPreviousTabText(DL);
     DL = frontDrawCursor(DL);
+#ifdef AVOID_UB
+    /* porting-notes D6: the decomp falls off the end of this Gfx*-returning
+     * function and the caller uses the result; N64 and x86-64 GCC -O2 return
+     * frontDrawCursor()'s result by accident of the return register (verified:
+     * identical machine code with and without this line). */
+    return DL;
+#endif
 }
 
 
@@ -4140,6 +4253,15 @@ u32 get_player_control_style(s32 playernum)
 s32 check_if_mp_stage_unlocked(s32 stage)
 {
     s32 players;
+#ifdef PORT
+    /* D979: the table is the port's stage registry, so an out-of-range
+     * index (e.g. a stale highlight right after a page change) means
+     * "not unlocked" instead of a wild read. */
+    if (stage < 0 || stage >= mpStagesCount())
+    {
+        return FALSE;
+    }
+#endif
     if (!multi_stage_setups[stage].min_player)
     {
         return FALSE;
@@ -4828,7 +4950,11 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   y = 0x8d;
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xff,viGetX(),viGetY(),0,0);
 
+#ifdef PORT
+  text = mpStageFolderText(MP_stage_selected);
+#else
   text = langGet(multi_stage_setups[MP_stage_selected].folder_text_preset);
+#endif
   x = 0xa0;
   y = 0xa1;
   if (unlock_stage_select) {
@@ -4909,6 +5035,17 @@ void init_menu0f_mpcharsel(void)
     tab_next_highlight = 0;
     tab_start_highlight = 0;
 
+#if defined(PORT)
+    /* Mod-loader M1 (capacity class): a drop-in mod's texture table may
+     * extend past the compiled MAX_TEXTURES; rommodTextureCap() returns the
+     * vanilla cap unchanged without a mod. The non-PORT form expands to the
+     * original expression so the N64 build's code is unchanged. */
+    u32 mpPhotoTexCap = rommodTextureCap(MAX_TEXTURES - 1);
+#define MPPHOTO_TEXCAP mpPhotoTexCap
+#else
+#define MPPHOTO_TEXCAP (u32)(MAX_TEXTURES - 1)
+#endif
+
     for ( i = 0; i < 64; i += 1)
     {
         s32 selected_photo = mp_chr_setup[i].select_photo;
@@ -4916,25 +5053,25 @@ void init_menu0f_mpcharsel(void)
         // Multiplayer character images are composed of 4 textures.
 
         // upper left
-        if (mpcharselimages[selected_photo * 4 + 0].index < (u32)(MAX_TEXTURES - 1))
+        if (mpcharselimages[selected_photo * 4 + 0].index < MPPHOTO_TEXCAP)
         {
             texLoadFromTextureNum(mpcharselimages[selected_photo * 4 + 0].index, 0);
         }
 
         // upper right
-        if (mpcharselimages[selected_photo * 4 + 1].index < (u32)(MAX_TEXTURES - 1))
+        if (mpcharselimages[selected_photo * 4 + 1].index < MPPHOTO_TEXCAP)
         {
             texLoadFromTextureNum(mpcharselimages[selected_photo * 4 + 1].index, 0);
         }
 
         // lower left
-        if (mpcharselimages[selected_photo * 4 + 2].index < (u32)(MAX_TEXTURES - 1))
+        if (mpcharselimages[selected_photo * 4 + 2].index < MPPHOTO_TEXCAP)
         {
             texLoadFromTextureNum(mpcharselimages[selected_photo * 4 + 2].index, 0);
         }
 
         // lower right
-        if (mpcharselimages[selected_photo * 4 + 3].index < (u32)(MAX_TEXTURES - 1))
+        if (mpcharselimages[selected_photo * 4 + 3].index < MPPHOTO_TEXCAP)
         {
             texLoadFromTextureNum(mpcharselimages[selected_photo * 4 + 3].index, 0);
         }
@@ -5848,6 +5985,12 @@ void init_menu12_mpstage(void)
   tab_start_highlight = FALSE;
   current_mp_stage_highlighted = MP_STAGE_RANDOM;
   load_walletbond();
+#ifdef PORT
+  /* D979: rebuild the registry from the current Game.CutContent setting and
+   * always open on the original page. */
+  mpStagesRebuild();
+  g_MpStagePage = 0;
+#endif
 }
 
 void update_menu12_mpstage(void) {
@@ -5860,11 +6003,23 @@ void interface_menu12_mpstage(void)
 {
     s32 row;
     s32 column;
+#ifdef PORT
+    s32 stage_base;
+#endif
 
     viSetFovY(FOV_Y_F);
     viSetAspect(ASPECT_RATIO_SD);
     viSetZRange(100.0f, 10000.0f);
     viSetUseZBuf(FALSE);
+#ifdef PORT
+    /* D979: L/R page the stage grid once per frame; a changed page drops the
+     * highlight until it is recomputed below. */
+    if (mpStagesHandlePageInput())
+    {
+        current_mp_stage_highlighted = -1;
+    }
+    stage_base = g_MpStagePage * MPSTAGES_PER_PAGE;
+#endif
     if (joyGetButtons(PLAYER_1, START_BUTTON|Z_TRIG|A_BUTTON) == 0)
     {
         tab_prev_highlight = FALSE;
@@ -5874,7 +6029,16 @@ void interface_menu12_mpstage(void)
         {
             tab_prev_highlight = TRUE;
         }
+#ifdef PORT
+        else if ((mpStagesPageCount() > 1) && frontCheckCursorOnStartTab())
+        {
+            /* D979: the MORE tab (pager) owns the top (START-slot) tab when
+             * the grid pages; its click region mirrors how PREVIOUS uses
+             * frontCheckCursorOnPreviousTab(). */
+            tab_next_highlight = TRUE;
+        }
         else
+#endif
         {
             if ((s32)cursor_v_pos >= 240)
             {
@@ -5906,10 +6070,25 @@ void interface_menu12_mpstage(void)
             }
 
             current_mp_stage_highlighted = (row * 4) + column;
+#ifdef PORT
+            current_mp_stage_highlighted = stage_base + current_mp_stage_highlighted;
+            /* Walk back to the nearest unlocked stage, but never below the
+             * page base: if nothing on this page is unlocked there is no
+             * highlight. */
+            while (current_mp_stage_highlighted > stage_base && check_if_mp_stage_unlocked(current_mp_stage_highlighted) == 0)
+            {
+                current_mp_stage_highlighted = current_mp_stage_highlighted - 1;
+            }
+            if (check_if_mp_stage_unlocked(current_mp_stage_highlighted) == 0)
+            {
+                current_mp_stage_highlighted = -1;
+            }
+#else
             while (check_if_mp_stage_unlocked(current_mp_stage_highlighted) == 0)
             {
                 current_mp_stage_highlighted = current_mp_stage_highlighted - 1;
             }
+#endif
         }
     }
     if (joyGetButtonsPressedThisFrame(PLAYER_1, START_BUTTON|Z_TRIG|A_BUTTON))
@@ -5918,7 +6097,20 @@ void interface_menu12_mpstage(void)
         {
             tab_prev_selected = TRUE;
         }
+#ifdef PORT
+        else if (tab_next_highlight)
+        {
+            /* D979: the MORE tab ALWAYS cycles the grid pages, wrapping on
+             * the last page; it never exits. The bottom PREVIOUS tab and a
+             * highlighted tile are the only ways out. This matches
+             * mpStagesHandlePageInput (port/src/mpstages.c), which wraps on
+             * every page source (L/R trigger, C/D, PageUp/PageDown). Only
+             * reachable when mpStagesPageCount() > 1, so % is safe. */
+            g_MpStagePage = (g_MpStagePage + 1) % mpStagesPageCount();
+            current_mp_stage_highlighted = -1;
+        }
         else
+#endif
         {
             if (current_mp_stage_highlighted >= MP_STAGE_RANDOM)
             {
@@ -6012,6 +6204,9 @@ Gfx * constructor_menu12_mpstage(Gfx *DL)
     spD8.f[1] = spD0.f[1] + 108.0f + 4.0f;
 
     count = 0;
+#ifdef PORT
+    s32 stage_base = g_MpStagePage * MPSTAGES_PER_PAGE;
+#endif
 
     for (spB4 = 0; spB4 != 3; spB4++)
     {
@@ -6019,13 +6214,25 @@ Gfx * constructor_menu12_mpstage(Gfx *DL)
 
         for (i_3 = 0; i_3 < 4; i_3++)
         {
+#ifdef PORT
+            if (stage_base + count < mpStagesCount())
+#else
             if (count < 12)
+#endif
             {
+#ifdef PORT
+                simage = &mpstageselimages[multi_stage_setups[stage_base + count].photo];
+#else
                 simage = &mpstageselimages[multi_stage_setups[count].photo];
+#endif
 
                 texSelect(&DL, simage, 1, 0, 2);
 
+#ifdef PORT
+                if (stage_base + count == current_mp_stage_highlighted)
+#else
                 if (count == current_mp_stage_highlighted)
+#endif
                 {
                     gDPSetCycleType(DL++, G_CYC_2CYCLE);
                     gDPSetFogColor(DL++, 0xff, 0xff, 0xff, 0x0a);
@@ -6033,7 +6240,11 @@ Gfx * constructor_menu12_mpstage(Gfx *DL)
 
                     display_image_at_position(&DL, &spD8.f[0], &spD0.f[0], 0x44, 0x2C, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, simage->level > 0, 1);
                 }
+#ifdef PORT
+                else if (check_if_mp_stage_unlocked(stage_base + count) != 0)
+#else
                 else if (check_if_mp_stage_unlocked(count) != 0)
+#endif
                 {
                     display_image_at_position(&DL, &spD8.f[0], &spD0.f[0], 0x44, 0x2C, 0, 0, 1, 0x6E, 0x6E, 0x6E, 0xFF, simage->level > 0, 0);
                 }
@@ -6072,28 +6283,49 @@ Gfx * constructor_menu12_mpstage(Gfx *DL)
 
             for (i_4 = 0; i_4 < 4; i_4++)
             {
+#ifdef PORT
+                if (stage_base + count_2 < mpStagesCount() && check_if_mp_stage_unlocked(stage_base + count_2))
+#else
                 if (count_2 < 12 && check_if_mp_stage_unlocked(count_2))
+#endif
                 {
                     var_s2_2 = 0x96969600;
 
+#ifdef PORT
+                    if (stage_base + count_2 == current_mp_stage_highlighted)
+#else
                     if (count_2 == current_mp_stage_highlighted)
+#endif
                     {
                         var_s2_2 = -0x100;
                     }
 
+#ifdef PORT
+                    textMeasure(&sp128, &sp124, mpStageSelectText(stage_base + count_2), ptrFontBankGothicChars, ptrFontBankGothic, 0);
+#else
                     textMeasure(&sp128, &sp124, langGet(multi_stage_setups[count_2].select_screen_text_preset), ptrFontBankGothicChars, ptrFontBankGothic, 0);
+#endif
 
                     sp130 = var_s6 - 0x1F;
                     sp12C = sp90 - sp128;
 
                     DL = microcode_constructor_related_to_menus(DL, sp130, sp12C, sp130 + sp124, sp12C + sp128, 0);
 
+#ifdef PORT
+                    DL = textRender(DL, &sp130, &sp12C, mpStageSelectText(stage_base + count_2), ptrFontBankGothicChars, ptrFontBankGothic, var_s2_2 | 0xFF, viGetX(), viGetY(), 0, 0);
+
+                    sp130 = var_s6 - 0x1F;
+                    sp12C = sp90 - sp128;
+
+                    DL = textRender(DL, &sp130, &sp12C, mpStageSelectText(stage_base + count_2), ptrFontBankGothicChars, ptrFontBankGothic, var_s2_2 | 0x64, viGetX(), viGetY(), 0, 0);
+#else
                     DL = textRender(DL, &sp130, &sp12C, langGet(multi_stage_setups[count_2].select_screen_text_preset), ptrFontBankGothicChars, ptrFontBankGothic, var_s2_2 | 0xFF, viGetX(), viGetY(), 0, 0);
 
                     sp130 = var_s6 - 0x1F;
                     sp12C = sp90 - sp128;
 
                     DL = textRender(DL, &sp130, &sp12C, langGet(multi_stage_setups[count_2].select_screen_text_preset), ptrFontBankGothicChars, ptrFontBankGothic, var_s2_2 | 0x64, viGetX(), viGetY(), 0, 0);
+#endif
                 }
 
                 var_s6 += 0x55;
@@ -6105,6 +6337,15 @@ Gfx * constructor_menu12_mpstage(Gfx *DL)
     }
 
     DL = microcode_constructor(DL);
+#ifdef PORT
+    /* D979: when the grid pages, the pager is the screen's (otherwise
+     * unused) top tab, drawn as a clickable "MORE" tab; the bottom
+     * PREVIOUS tab still exits to the MP menu. */
+    if (mpStagesPageCount() > 1)
+    {
+        DL = frontAddNextTabMoreText(DL);
+    }
+#endif
     DL = frontAddPreviousTabText(DL);
     DL = frontDrawCursor(DL);
 
@@ -6588,9 +6829,23 @@ void load_briefing_text_for_stage(void)
     Gfx *temp_s0;
     s32 argg;
 
+#ifdef PORT
+    {
+        /* D1043: a files-only mod picked in F10 from the menus applies here,
+         * before this briefing reads its files, rather than at the next stage
+         * load (the mission start). Inert unless a swap is pending. */
+        extern void rommodSwapApply(void);
+        rommodSwapApply();
+    }
+#endif
+
     // what is this
 #ifdef PORT
-    temp_s0 = (Gfx *)(ptr_logo_and_walletbond_DL + (4096*10));
+    /* File-select folders (M-201): past the PC wallet model's 0x17000
+     * reservation (see init_menu05_fileselect). The briefing data loaded here
+     * overwrote the wallet model tail -> folder bodies/photos vanished after
+     * backing out of a file. Layout-only. */
+    temp_s0 = (Gfx *)(ptr_logo_and_walletbond_DL + 0x17000);
 #else
     temp_s0 = (s32)(ptr_logo_and_walletbond_DL) + (s32)(4096*10);
 #endif
@@ -6606,20 +6861,7 @@ void load_briefing_text_for_stage(void)
      * and the objective/briefing text renders blank (D143).  Decode in
      * place, mirroring langFixupLoadedBank() in language.c. */
     if (ptrbriefingdata) {
-        if (getenv("GE_D178")) {
-            const u16 *w = (const u16 *)ptrbriefingdata;
-            fprintf(stderr, "D178 %s raw brief=%04x,%04x,%04x,%04x obj0=%04x/%04x obj3=%04x/%04x seldiff=%d\n",
-                    (const char *)mission_folder_setup_entries[briefingpage].briefing_name_ptr,
-                    w[0], w[1], w[2], w[3], w[4], w[5], w[10], w[11],
-                    (int)selected_difficulty);
-        }
         romdataFixupBriefing((u8 *)ptrbriefingdata);
-        if (getenv("GE_D178")) {
-            const u16 *w = (const u16 *)ptrbriefingdata;
-            fprintf(stderr, "D178 %s fix brief=%04x,%04x,%04x,%04x obj0=%04x/%04x obj3=%04x/%04x\n",
-                    (const char *)mission_folder_setup_entries[briefingpage].briefing_name_ptr,
-                    w[0], w[1], w[2], w[3], w[4], w[5], w[10], w[11]);
-        }
     }
 #endif
 
@@ -6743,6 +6985,13 @@ void interface_menu0A_briefing(void)
     frontUpdateControlStickPosition();
     if (tab_next_selected)
     {
+#ifdef GE_ONLINE
+        /* D1095: hosting with a partner connected: the mission starts as co-op */
+        if (netmenuCoopFromSolo(selected_stage, selected_difficulty))
+        {
+            return;
+        }
+#endif
         frontChangeMenu(MENU_RUN_STAGE, TRUE);
         return;
     }
@@ -6959,6 +7208,11 @@ void init_menu0C_missionfailed(void)
 {
   tab_next_selected = FALSE;
   tab_prev_selected = FALSE;
+#ifdef GE_ONLINE
+  /* D1072 H6 / D1091: a co-op report resolves briefingpage from selected_stage
+   * (the co-op launch leaves it -1) before the briefing text loads */
+  (void)netCoopReportEnter();
+#endif
   load_walletbond();
   load_briefing_text_for_stage();
   frontSetCursorPositionToNextTab();
@@ -7036,6 +7290,14 @@ void interface_menu0C_missionfailed(void)
     }
     if (tab_prev_selected)
     {
+#ifdef GE_ONLINE
+        /* D1072 H6 / D1091: every co-op report exit returns to MP options */
+        if (netCoopReportExit())
+        {
+            frontChangeMenu(MENU_MP_OPTIONS, 1);
+            return;
+        }
+#endif
         frontChangeMenu(MENU_MISSION_SELECT, FALSE);
         set_cursor_to_stage_solo(mission_folder_setup_entries[briefingpage].mission_num);
     }
@@ -7217,6 +7479,15 @@ void interface_menu0D_missioncomplete()
     set_item_visibility_in_objinstance(walletinst[0], SW_CLASSIFIED, 1);
     frontUpdateControlStickPosition();
 
+#ifdef GE_ONLINE
+    /* D1072 H6 / D1091: every co-op report exit returns to MP options (no solo
+     * flow, no save) */
+    if ((tab_next_selected || tab_prev_selected) && netCoopReportExit())
+    {
+        frontChangeMenu(MENU_MP_OPTIONS, 1);
+        return;
+    }
+#endif
     if (tab_next_selected)
     {
         if (frontCompleteAllObjectivesAliveSuccess() && (!g_AppendCheatSinglePlayer))
@@ -7331,6 +7602,14 @@ Gfx *constructor_menu0D_missioncomplete(Gfx *DL)
     y = 0xA7;
     DL = frontPrintText(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
 
+#ifdef GE_ONLINE
+    /* D1072 H6 / D1091: a co-op report has no save folder (selected_folder_num -1 -> NULL save) */
+    if (netCoopReportActive())
+    {
+        besttime = 0;
+    }
+    else
+#endif
     besttime = fileGetSaveStageDifficultyTime( fileGetSaveForFoldernum(selected_folder_num), mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty);
     if ((besttime == 0) || (!(besttime < 0x3FF))) {
         besttime = -1;
@@ -7416,7 +7695,7 @@ Gfx *constructor_menu0D_missioncomplete(Gfx *DL)
     x = 0x37;
     y = 0xDC;
     DL = frontPrintText(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
-    strcpy(stagename, frontGetPlayersFavoriteWeaponInHand(0, 0));
+    strcpy(stagename, PORT_N64PTR(char, frontGetPlayersFavoriteWeaponInHand(0, 0)));
     if ((array_favweapon[0][0] > 0) && (array_favweapon[0][1] == array_favweapon[0][0]))
     {
         temp = strlen(stagename)-1;
@@ -7491,6 +7770,13 @@ Gfx *constructor_menu0D_missioncomplete(Gfx *DL)
     DL = frontAddNextTabText(DL);
     DL = frontAddPreviousTabText(DL);
     DL = frontDrawCursor(DL);
+#ifdef AVOID_UB
+    /* porting-notes D6: the decomp falls off the end of this Gfx*-returning
+     * function and the caller uses the result; N64 and x86-64 GCC -O2 return
+     * frontDrawCursor()'s result by accident of the return register (verified:
+     * identical machine code with and without this line). */
+    return DL;
+#endif
 }
 
 
@@ -7751,7 +8037,11 @@ Gfx *constructor_menu16_nocontrollers(Gfx *DL)
     s32 x2;
     s32 x;
     s32 y;
+#ifdef PORT
+    char *text;
+#else
     s32 text;
+#endif
     s32 conConnected = joyGetConnectedControllers();
     s32 numContCon = 0;
 
@@ -7770,16 +8060,16 @@ Gfx *constructor_menu16_nocontrollers(Gfx *DL)
     if ((numContCon == 0) || (numContCon == 1) || (numContCon == 2) || (numContCon == 3)) {
         text = langGet(getStringID(LTITLE, TITLE_STR_118_NOCONT)); //NO CONTROLLER IN CONTROLLER SOCKET 1
     }
-    textMeasure(&y2, &x2, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
+    textMeasure(&y2, &x2, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, 0);
     x = 0xDC - (x2 >> 1);
     y = 0x99 - (y2 >> 1);
 #ifdef BUGFIX_R1
     if (j_text_trigger) {
-        DL = textRenderOutlined(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, -1, 0x8000FF, viGetX(), viGetY(), 0, 0);
+        DL = textRenderOutlined(DL, &x, &y, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, -1, 0x8000FF, viGetX(), viGetY(), 0, 0);
     }
     else {
 #endif
-        DL = textRender(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
+        DL = textRender(DL, &x, &y, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
 #ifdef BUGFIX_R1
     }
 #endif
@@ -7788,16 +8078,16 @@ Gfx *constructor_menu16_nocontrollers(Gfx *DL)
     if ((numContCon == 0) || (numContCon == 1) || (numContCon == 2) || (numContCon == 3)) {
         text = langGet(getStringID(LTITLE, TITLE_STR_119_ATTACHCONT)); //PLEASE POWER OFF AND ATTACH A CONTROLLER
     }
-    textMeasure(&y2, &x2, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
+    textMeasure(&y2, &x2, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, 0);
     x = 0xDC - (x2 >> 1);
     y = 0xB1 - (y2 >> 1);
 #ifdef BUGFIX_R1
     if (j_text_trigger) {
-        DL = textRenderOutlined(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, -1, 0x8000FF, viGetX(), viGetY(), 0, 0);
+        DL = textRenderOutlined(DL, &x, &y, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, -1, 0x8000FF, viGetX(), viGetY(), 0, 0);
     }
     else {
 #endif
-        DL = textRender(DL, &x, &y, text, ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
+        DL = textRender(DL, &x, &y, PORT_N64PTR(char, text), ptrFontZurichBoldChars, ptrFontZurichBold, -1, viGetX(), viGetY(), 0, 0);
 #ifdef BUGFIX_R1
     }
 #endif
@@ -7860,15 +8150,6 @@ void init_menu18_displaycast(void)
     randomly_selected_intro_animation = randomGetNext() % ((u32) intro_animation_count);
     body = intro_char_table[intro_character_index].body;
     head = intro_char_table[intro_character_index].head;
-#ifdef PORT
-    /* TEMP D64: dump the live cast-table entry (suspected .data clobber). */
-    if (getenv("GE_D63")) {
-        const u32 *e = (const u32 *)&intro_char_table[intro_character_index];
-        osSyncPrintf("D64 cast-table idx=%d body=%d head=%08x raw=[%08x %08x %08x %08x %08x]\n",
-                     (int)intro_character_index, (int)body, (unsigned)head,
-                     e[0], e[1], e[2], e[3], e[4]);
-    }
-#endif
     cameraPreset = intro_animation_table[randomly_selected_intro_animation].camera_preset;
     
     if (body == BODY_Special_Operations_Uniform)
@@ -7914,7 +8195,7 @@ void init_menu18_displaycast(void)
     /* PC port (D45/D46): cast-screen chain strict bound is 0x240DC (rifle);
      * D46 overlap-safety analysis: R >= P_conv + 16*M_actual, so the zbuf
      * below must not be clobbered by marker expansion into [P_conv, R). */
-    bufferRemaining = 0x25000; 
+    bufferRemaining = rommodCastBufSize(); /* D1030: 0x25000 unless a mod's models need more */
 #else
     bufferRemaining = 0x18160; 
 #endif
@@ -7935,15 +8216,6 @@ void init_menu18_displaycast(void)
     bufferRemaining -= allocSize;
     bufferPtr += allocSize;
 
-#ifdef PORT
-    /* TEMP D64: dump head/body/index state right before the wild access. */
-    if (getenv("GE_D63")) {
-        extern u32 num_male_heads, num_female_heads;
-        osSyncPrintf("D64 pre-citem idx=%d body=%d head=%08x nmh=%u nfh=%u\n",
-                     (int)intro_character_index, (int)body, (unsigned)head,
-                     num_male_heads, num_female_heads);
-    }
-#endif
     if (head >= 0)
     {
         headHeader = c_item_entries[head].header;
@@ -8022,7 +8294,7 @@ void init_menu18_displaycast(void)
 #else
     modelSetAnimPlaySpeed(cast_model, 0.5f, 0);
 #endif
-    modelSetAnimation(cast_model, (struct ModelAnimation *)N64_TO_HOST(animation_table_ptrs1[intro_animation_table[randomly_selected_intro_animation].animID]), flip, intro_animation_table[randomly_selected_intro_animation].startframeoffset, intro_animation_table[randomly_selected_intro_animation].playback_speed, 0.0f);
+    modelSetAnimation(cast_model, PORT_N64PTR(ModelAnimation, animation_table_ptrs1[intro_animation_table[randomly_selected_intro_animation].animID]), flip, intro_animation_table[randomly_selected_intro_animation].startframeoffset, intro_animation_table[randomly_selected_intro_animation].playback_speed, 0.0f);
 
     g_MenuTimer = 0;
     cast_camera_dist_start = ((((f32) ((u32) randomGetNext())) * (1.0f / U32_MAX)) * 80.0f) + 70.0f;
@@ -8129,27 +8401,14 @@ void interface_menu18_displaycast(void)
         }
 
         f = intro_character_index;
-#ifdef PORT
-        /* TEMP D65: trace the cast-end decision. */
-        if (getenv("GE_D63"))
-            osSyncPrintf("D65 cast-end f=%d body=%d\n", (int)f, (int)intro_char_table[f].body);
-#endif
         if (intro_char_table[f].body < 0)
         {
             intro_character_index = 0;
             f = 0;
-#ifdef PORT
-            if (getenv("GE_D63"))
-                osSyncPrintf("D65 cast-end RESET idx=0\n");
-#endif
         }
 
         if (intro_character_index > 0)
         {
-#ifdef PORT
-            if (getenv("GE_D63"))
-                osSyncPrintf("D65 cast-end frontChangeMenu idx=%d\n", (int)intro_character_index);
-#endif
             frontChangeMenu(MENU_DISPLAY_CAST, 1);
         }
         else if (full_actor_intro != 0)
@@ -8412,18 +8671,6 @@ Gfx *constructor_menu18_displaycast(Gfx *DL)
  
     DL = microcode_constructor(DL);
  
-#ifdef PORT
-    /* TEMP D65: dump index state at the crashing langGet. */
-    if (getenv("GE_D63")) {
-        int i65 = (int)intro_character_index;
-        osSyncPrintf("D65 ctor idx=%d full=%d\n", i65, (int)full_actor_intro);
-        if (i65 >= 0 && i65 <= 40) {
-            const u32 *e = (const u32 *)&intro_char_table[i65];
-            osSyncPrintf("D65 ctor raw=[%08x %08x %08x %08x %08x]\n",
-                         e[0], e[1], e[2], e[3], e[4]);
-        }
-    }
-#endif
     if (full_actor_intro == FALSE)
     {
         text = langGet( (u16)intro_char_table[intro_character_index].text1);
@@ -8558,8 +8805,20 @@ Gfx * constructor_menu19_spectrum(Gfx * DL)
 #endif
 
 
+#ifdef GE_ONLINE
+extern s32 netplayClientStartLocked(s32 isRunStage);   /* D1081 (port/src/net/netplay.c) */
+#endif
+
 void frontChangeMenu(MENU menu, s32 reload)
 {
+#ifdef GE_ONLINE
+    /* D1081 RULE-2 (standing grant 2026-10-21): in a live session the host
+     * picks the mission; the client's own stage start is a no-op. */
+    if (netplayClientStartLocked(menu == MENU_RUN_STAGE))
+    {
+        return;
+    }
+#endif
     if ((menu == MENU_RUN_STAGE) || (menu == MENU_SPECTRUM_EMU))
     {
         is_emulating_spectrum = TRUE;
@@ -8614,7 +8873,11 @@ void menu_init(void)
     {
         if (viGetFrameBuf2() == (cfb_16[1]))
         {
+#ifdef PORT
+            viSetFrameBuf2((u8 *)(uintptr_t)(u32)(ptr_menu_videobuffer));  /* D441: zero-extend s32-held DRAM ptr */
+#else
             viSetFrameBuf2(ptr_menu_videobuffer);
+#endif
         }
 
         viSetAspect(MENU_INIT_ASPECT_440);
@@ -8742,6 +9005,16 @@ void menu_init(void)
             {
                 frontChangeMenu(MENU_LEGAL_SCREEN, 1);
             }
+#ifdef GE_ONLINE
+            else if (netCoopReportRoute())
+            {
+                /* D1072 H6 / D1091: this router runs when the stage is QUEUED (the
+                 * post-stage menu is chosen at stage start and kept across the
+                 * stage); a co-op campaign end routes to the solo mission report,
+                 * init_menu0C resolves briefingpage */
+                frontChangeMenu(MENU_MISSION_FAILED, 1);
+            }
+#endif
             else if (gamemode == GAMEMODE_MULTI)
             {
                 frontChangeMenu(MENU_MP_OPTIONS, 1);
@@ -8765,6 +9038,22 @@ void menu_init(void)
 
 Gfx * menu_jump_constructor_handler(Gfx *DL)
 {
+#ifdef PORT
+    /* D335: under native widescreen the front end is 4:3 logical content;
+     * pillarbox it (centred, undistorted) instead of stretching it to the
+     * window. input.c maps the menu pointer into the same centred region. */
+    PORT_HUD_ASPECT(DL, GE_HUD_ASPECT_CENTER);
+    {
+        /* D335a: a full-canvas scissor set while CENTER is active is squeezed
+         * to the pillarbox, so off-canvas draws (the gun-barrel backdrop sliding
+         * in from logical x > 320) clip at the 4:3 edge as they would at the
+         * N64 screen edge instead of painting into the side bars. */
+        extern f32 portNativeAspect(void);
+        if (portNativeAspect() > 1.3334f) {
+            gDPSetScissor(DL++, G_SC_NON_INTERLACE, 0, 0, viGetX(), viGetY());
+        }
+    }
+#endif
     switch(current_menu) {
         case MENU_LEGAL_SCREEN:
             DL = constructor_menu00_legalscreen(DL);
@@ -8842,6 +9131,21 @@ Gfx * menu_jump_constructor_handler(Gfx *DL)
             DL = constructor_menu19_spectrum(DL);
     }
 
+#ifdef PORT
+    PORT_HUD_ASPECT(DL, GE_HUD_ASPECT_NONE);
+    {
+        /* D335a follow-up: fast3d stores the scissor as adjusted when it was
+         * set, so the pillarbox scissor above would persist -- squeezed to the
+         * 4:3 centre -- into the first stage frames after the front end hands
+         * over, clipping anything the stage draws before setting its own
+         * scissor (right-anchored HUD such as the ammo counter vanished).
+         * Re-set the full-canvas scissor with the aspect mode off. */
+        extern f32 portNativeAspect(void);
+        if (portNativeAspect() > 1.3334f) {
+            gDPSetScissor(DL++, G_SC_NON_INTERLACE, 0, 0, viGetX(), viGetY());
+        }
+    }
+#endif
     return DL;
 }
 

@@ -1,12 +1,13 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <ultra64.h>
 #include <ramrom.h>
 #include <memp.h>
 #include "image_bank.h"
 #ifdef PORT
 #include <gimgfixup.h>
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
 #endif
 
 // bss
@@ -19,7 +20,14 @@ s32 img_bitcount;
 //8008D0AC
 s32 dword_CODE_bss_8008D0AC;
 //8008D0B0;
+#ifdef PORT
+/* D457: holds (base - 0x02000000) as a pointer-width value; adding an N64
+ * segmented image address (0x02000000 + off) yields the real pointer. The N64
+ * arm's 32-bit wrap trick (+0xFE000000) is only valid mod 2^32. */
+uintptr_t globalbank_rdram_offset;
+#else
 s32 globalbank_rdram_offset;
+#endif
 //8008D0B4;
 s32 *pGlobalimagetable;
 //8008D0B8;
@@ -92,11 +100,23 @@ extern u8* _GlobalimagetableSegmentRomStart;
 
 
 #ifdef PORT
-/* pos is a real pointer into the compressed stream. */
-void texSetBitstring(void *pos) {
-    img_curpos = (u8 *)pos;
+void texSetBitstring(u8 *pos)
 #else
-void texSetBitstring(s32 pos) {
+void texSetBitstring(s32 pos)
+#endif
+{
+#if defined(PORT)
+    /* D588: the argument is a LIVE host pointer; take it at full pointer
+     * width. The pre-#95 code zero-extended the s32 (D441); the #95
+     * re-apply re-based it through portN64ToHost(), which remaps the D131
+     * image-relative range [0x40000000, 0x70000000) onto the image and
+     * mis-maps any native (out-of-window) pointer whose low 32 bits fall
+     * there -- e.g. the Windows game thread's native 8 MB stack
+     * (0x618Dxxxx..0x620Dxxxx), whose compbuffer pointer faulted in
+     * texReadBits(). Full width is identity at base 0 (Win/Linux) and
+     * exact for in-window (macOS) pointers. */
+    img_curpos = pos;
+#else
     img_curpos = pos;
 #endif
     img_curdatatable = 0;
@@ -242,16 +262,6 @@ enum {
 #define GIMG_OFF(sym) (0x02000000u + g_pc_gimg_off_##sym) /* == N64 (u32)&sym */
 #else
 #define GIMG_OFF(sym) ((u32)&(sym))
-
-#endif
-
-/* globalbank_rdram_offset + GIMG_OFF(sym) sums to the image table's window
- * offset (the 0xFE000000 + 0x02000000 pair wraps to zero, as on the N64), so
- * it is an N64 address and needs the window base to become a pointer. */
-#ifdef PORT
-#define GIMG_PTR(sym) ((void *)N64_TO_HOST(globalbank_rdram_offset + GIMG_OFF(sym)))
-#else
-#define GIMG_PTR(sym) ((void *)(globalbank_rdram_offset + GIMG_OFF(sym)))
 #endif
 
 void texReset(void)
@@ -262,73 +272,75 @@ void texReset(void)
     size = (u32)&_GlobalimagetableSegmentEnd - (u32)&_GlobalimagetableSegmentStart;
     pGlobalimagetable = mempAllocBytesInBank(size + 0x1000, MEMPOOL_STAGE);
 #ifdef PORT
-    /* Round up to 4K without dropping the high half of a real allocation. */
-    pGlobalimagetable = (s32 *)(((uintptr_t)pGlobalimagetable + 0xFFFu)
-                                & ~(uintptr_t)0xFFFu);
+    pGlobalimagetable = (s32 *)(((uintptr_t)pGlobalimagetable + 0xFFFU) & ~(uintptr_t)0xFFF);
 #else
     pGlobalimagetable = ((u32)pGlobalimagetable + 0xFFFU) & 0xFFFFF000;
 #endif
 
-    romCopy(pGlobalimagetable, &_GlobalimagetableSegmentRomStart, size);
+    romCopy(PORT_N64PTR(void, pGlobalimagetable), &_GlobalimagetableSegmentRomStart, size);
 
 #ifdef PORT
     /* D68 (docs/dev/findings.md): the ROM copy is N64 big-endian; convert
      * the CPU-interpreted u32 fields (IMAGESEG Gfx w1 words and
      * sImageTableEntry.index) to host order before any code reads them. */
-    gimgFixupGlobalimagetable((u8 *)pGlobalimagetable);
+    gimgFixupGlobalimagetable((u8 *)PORT_N64PTR(void, pGlobalimagetable));
 #endif
 
+#ifdef PORT
+    globalbank_rdram_offset = (uintptr_t)pGlobalimagetable - 0x02000000u;
+#else
     globalbank_rdram_offset = (u32)pGlobalimagetable + 0xFE000000;
-    genericimage = GIMG_PTR(s_genericimage);
-    impactimages = GIMG_PTR(s_impactimages);
-    explosion_smokeimages = GIMG_PTR(s_explosion_smokeimages);
-    scattered_explosions = GIMG_PTR(s_scattered_explosions);
-    flareimage1 = GIMG_PTR(s_flareimage1);
-    flareimage2 = GIMG_PTR(s_flareimage2);
-    flareimage3 = GIMG_PTR(s_flareimage3);
-    flareimage4 = GIMG_PTR(s_flareimage4);
-    flareimage5 = GIMG_PTR(s_flareimage5);
-    ammo9mmimage = GIMG_PTR(s_ammo9mmimage);
-    rifleammoimage = GIMG_PTR(s_rifleammoimage);
-    shotgunammoimage = GIMG_PTR(s_shotgunammoimage);
-    knifeammoimage = GIMG_PTR(s_knifeammoimage);
-    glaunchammoimage = GIMG_PTR(s_glammoimage);
-    rocketammoimage = GIMG_PTR(s_rocketammoimage);
-    genericmineammoimage = GIMG_PTR(s_genericmineammoimage);
-    grenadeammoimage = GIMG_PTR(s_grenadeammoimage);
-    magnumammoimage = GIMG_PTR(s_magnumammoimage);
-    goldengunammoimage = GIMG_PTR(s_goldengunammoimage);
-    remotemineammoimage = GIMG_PTR(s_remotemineammoimage);
-    timedmineammoimage = GIMG_PTR(s_timedmineammoimage);
-    proxmineammoimage = GIMG_PTR(s_proxmineammoimage);
-    tankammoimage = GIMG_PTR(s_tankammoimage);
-    crosshairimage = GIMG_PTR(s_crosshairimage);
-    betacrosshairimage = GIMG_PTR(s_betacrosshairimage);
-    glassoverlayimage = GIMG_PTR(s_glassoverlayimage);
-    monitorimages = GIMG_PTR(s_monitorimages);
-    skywaterimages = GIMG_PTR(s_skywaterimages);
-    mainfolderimages = GIMG_PTR(s_mainfolderimages);
-    mpradarimages = GIMG_PTR(s_mpradarimages);
-    mpcharselimages = GIMG_PTR(s_mpcharselimages);
-    mpstageselimages = GIMG_PTR(s_mpstageselimages);
+#endif
+    genericimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_genericimage));
+    impactimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_impactimages));
+    explosion_smokeimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_explosion_smokeimages));
+    scattered_explosions = (void *) (globalbank_rdram_offset + GIMG_OFF(s_scattered_explosions));
+    flareimage1 = (void *) (globalbank_rdram_offset + GIMG_OFF(s_flareimage1));
+    flareimage2 = (void *) (globalbank_rdram_offset + GIMG_OFF(s_flareimage2));
+    flareimage3 = (void *) (globalbank_rdram_offset + GIMG_OFF(s_flareimage3));
+    flareimage4 = (void *) (globalbank_rdram_offset + GIMG_OFF(s_flareimage4));
+    flareimage5 = (void *) (globalbank_rdram_offset + GIMG_OFF(s_flareimage5));
+    ammo9mmimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_ammo9mmimage));
+    rifleammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_rifleammoimage));
+    shotgunammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_shotgunammoimage));
+    knifeammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_knifeammoimage));
+    glaunchammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_glammoimage));
+    rocketammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_rocketammoimage));
+    genericmineammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_genericmineammoimage));
+    grenadeammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_grenadeammoimage));
+    magnumammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_magnumammoimage));
+    goldengunammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_goldengunammoimage));
+    remotemineammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_remotemineammoimage));
+    timedmineammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_timedmineammoimage));
+    proxmineammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_proxmineammoimage));
+    tankammoimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_tankammoimage));
+    crosshairimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_crosshairimage));
+    betacrosshairimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_betacrosshairimage));
+    glassoverlayimage = (void *) (globalbank_rdram_offset + GIMG_OFF(s_glassoverlayimage));
+    monitorimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_monitorimages));
+    skywaterimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_skywaterimages));
+    mainfolderimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_mainfolderimages));
+    mpradarimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_mpradarimages));
+    mpcharselimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_mpcharselimages));
+    mpstageselimages = (void *) (globalbank_rdram_offset + GIMG_OFF(s_mpstageselimages));
 
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x000), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x078), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x120), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x1c8), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x270), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x318), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x3c0), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x468), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x510), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x5b8), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x660), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x708), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x7b0), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x858), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x900), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0x9a8), 0);
-    texLoadFromDisplayList(GIMG_PTR(globalDL_0xa50), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x000)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x078)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x120)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x1c8)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x270)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x318)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x3c0)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x468)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x510)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x5b8)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x660)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x708)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x7b0)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x858)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x900)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0x9a8)), 0);
+    texLoadFromDisplayList((Gfx *)(globalbank_rdram_offset + GIMG_OFF(globalDL_0xa50)), 0);
 
     texLoad(genericimage, 0);
 
@@ -346,6 +358,6 @@ void texReset(void)
     /* D68: explosion.c executes the compiled globalDL_0xNNN shadows via
      * g_ExplosionDisplayLists[]; copy the IMAGESEG words that texLoad()
      * patched in the ROM copy over into those arrays. */
-    gimgSyncCompiledGlobalDLs((u8 *)pGlobalimagetable);
+    gimgSyncCompiledGlobalDLs((u8 *)PORT_N64PTR(void, pGlobalimagetable));
 #endif
 }

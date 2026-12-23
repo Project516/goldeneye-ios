@@ -2,6 +2,7 @@
 #include <PR/os.h>
 #ifdef PORT
 #include <stdlib.h>
+#include <stdio.h>
 #endif
 #include "bondview.h"
 #include <bondconstants.h>
@@ -37,11 +38,20 @@
 #include "game/lv.h"
 #include "game/ramromreplay.h"
 #include "game/rsp.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1089: co-op solo-stage memory string */
+#endif
 #include "game/stan.h"
 #include "game/textrelated.h"
 #include "game/player.h"
 #include "game/frametiming.h"
 #include "PR/R4300.h"
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 
 /**
  * @file boss.c
@@ -164,7 +174,18 @@ void bossInitMainthreadData(void)
     OSMesg bossmsg;
     OSTimer bosstimer;
     OSMesgQueue bossmq;
+#ifdef PORT
+    /* D611 (macos branch): the mempool arena start is a live host pointer,
+     * not a 32-bit address, once PORT_ADDR_BASE != 0 (arm64 macOS: the 4 GiB
+     * __PAGEZERO forbids the base-0 view, D609). Same class as D453, which
+     * widened mempCheckMemflagTokens' own parameter to uintptr_t but left
+     * this caller's carrier truncating. Identity at PORT_ADDR_BASE == 0
+     * (see the assignment below: the N64 expression is the identity on any
+     * address below 4 GiB). */
+    uintptr_t start;
+#else
     u32 start;
+#endif
     u32 unused;
     s32 i;
 
@@ -261,9 +282,15 @@ void bossInitMainthreadData(void)
     }
 
 #ifdef PORT
-    /* Bound by port/src/dram.c; its value is the address the N64 build got
-     * from the symbol itself. */
-    start = (PHYS_TO_K0(osVirtualToPhysical(_bssSegmentEnd)));
+    /* D611: the N64 expression round-trips the address through two 32-bit
+     * carriers (osVirtualToPhysical returns u32; PHYS_TO_K0 is (u32)(x)),
+     * which is lossless only while the arena sits below 4 GiB. Take the
+     * committed address directly - dram_syms.S defines _bssSegmentEnd as
+     * PORT_DRAM_V1_BASE + 0x50000, i.e. the same value the N64 expression
+     * yields at PORT_ADDR_BASE == 0. The size argument below keeps its
+     * (u32) operands: both carriers truncate consistently, so the extent
+     * (block - start) is base-invariant. */
+    start = (uintptr_t)&_bssSegmentEnd;
 #else
     start = (PHYS_TO_K0(osVirtualToPhysical(&_bssSegmentEnd)));
 #endif
@@ -373,13 +400,7 @@ void bossMainloop(void)
     u32 pendingGfx = 0;
     s32 freeGfx;
     s32 mainTickElapsed;
-#ifdef PORT
-    /* Holds &localGfxDoneMsg, a real stack address, and is handed to the
-     * scheduler as an OSMesg. An s32 truncates it. */
-    OSMesg rspReplyMsg;
-#else
     s32 rspReplyMsg;
-#endif
 
     u32 unused_stackpadding_[56];
 
@@ -468,7 +489,16 @@ void bossMainloop(void)
                 }
             }
 
+#ifdef GE_ONLINE
+            /* D1089: a co-op load of a solo stage takes the solo setup (D1072 H1),
+             * so its pools must fit the solo setup too: per-field max of both rows */
+            {
+                const char *coopmem = netCoopMemallocString(g_StageNum, get_selected_num_players());
+                tokenSetString(coopmem != NULL ? coopmem : (const char *)memallocstringtable[stringIndex].string);
+            }
+#else
             tokenSetString(memallocstringtable[stringIndex].string);
+#endif
         }
 
         mempResetBank(MEMPOOL_STAGE);
@@ -477,13 +507,87 @@ void bossMainloop(void)
         {
             g_CurentMaMallocValue = (s32) (strtol(tokenFind(1, "-ma"), NULL, 0) * 1024);
         }
+#ifdef PORT
+        /* D294: PC visibility settings (Video.FovScale / WidescreenAuto /
+         * DrawDistance / LodDistance) keep more rooms on screen at once than
+         * the N64's fixed view, so the authored `-ma` room pool can exhaust;
+         * memaAlloc() then fails and undrawn rooms render as solid black.
+         * Scale the pool by portRoomPoolScale() (1.0 at all-N64-faithful
+         * settings, capped 2.0x) and never let it eat more than the STAGE
+         * bank minus 128 KB headroom for zbuf/object resources. */
+        {
+            extern f32 portRoomPoolScale(void);
+            f32 scale = portRoomPoolScale();
+            s32 avail;
+            u32 scaled;
 
+            if (scale < 0.9999f || scale > 1.0001f) {
+                /* D917: an XBLA stage's larger display list halves come out
+                 * of the bank after the room pool (dyn.c); keep room for them */
+                extern s32 portDynGfxReserve(void);
+                /* D929: on the route, the level load keeps what the console
+                 * layout leaves it (dyn.c) plus 128 KB for what is allocated
+                 * between the pool and the halves; 128 KB elsewhere */
+                extern s32 portDynStageHeadroom(s32 maAuthored);
+                s32 headroom = portDynStageHeadroom(g_CurentMaMallocValue);
+                if (portDynGfxReserve()) {
+                    headroom += 0x20000;
+                }
+                scaled = (u32)(((s64)g_CurentMaMallocValue * (s64)(scale * 4.0f) + 3) / 4);
+                avail = mempGetBankSizeLeft(MEMPOOL_STAGE) - headroom - portDynGfxReserve();
+                if ((s32)scaled > avail) {
+                    /* never past the bank: the authored pool at worst (D929) */
+                    scaled = avail >= (s32)g_CurentMaMallocValue ? (u32)avail : g_CurentMaMallocValue;
+                }
+                g_CurentMaMallocValue = scaled;
+            }
+        }
+#endif
+
+#ifdef PORT
+        if (getenv("GE_D294")) { osSyncPrintf("D294 stage=%d ma=%d\n", (s32)g_StageNum, (s32)g_CurentMaMallocValue); }
+#endif
         memaReset(mempAllocBytesInBank(g_CurentMaMallocValue, MEMPOOL_STAGE), g_CurentMaMallocValue);
         reset_play_data_ptrs();
+#ifdef PORT
+        /* D235 (wrong textures after dying/restarting a level): the port-side
+         * GL texture cache (port/fast3d/gfx_pc.cpp TextureCacheMap) is keyed by
+         * (source address, palette addrs, fmt, siz, size_bytes, palette_hash)
+         * with NO content check. The MEMPOOL_STAGE arena those stage-texture
+         * source addresses live in was just reset above, so every entry
+         * pointing into it is stale. On a death/restart the texpool can place
+         * a DIFFERENT image at an address that held another one during the
+         * previous run of this level -> cache hit returns the old image =
+         * "wrong textures" that only ever appear on the reload path, never on
+         * a cold boot. The N64 has no such cache (the RSP re-reads DRAM every
+         * frame), so clearing it here is a port-only correctness fix; the
+         * re-uploads are pixel-identical and cost one-time during the loading
+         * screen. videoResetTextureCache() existed for exactly this and had
+         * zero callers -- this is the wiring. GE_D235=1 logs how many stale
+         * entries each transition actually purged (evidence for the finding;
+         * a cold boot into a level should log 0, a death/restart >0). */
+        {
+            static int ge_d235 = -1;
+            if (ge_d235 < 0) ge_d235 = getenv("GE_D235") != NULL;
+            extern void videoResetTextureCache(void);
+            extern int gfx_texture_cache_count(void);
+            if (ge_d235)
+                osSyncPrintf("D235: stage=%d texcache entries purged at load=%d\n",
+                             (s32)g_StageNum, gfx_texture_cache_count());
+            videoResetTextureCache();
+        }
+#endif
 
         localSelectedNumPlayers = 0;
         if (g_StageNum != LEVELID_TITLE)
         {
+#ifdef PORT
+            /* D909-2P test harness (GE_FORCE2P): force 2P for this load,
+             * written by the port side (port/src/input.c) before the
+             * player-count read below; env-gated, inert when unset. */
+            extern void inputForceNumPlayers(void);
+            inputForceNumPlayers();
+#endif
             localSelectedNumPlayers = 1;
             if (get_selected_num_players() >= 2)
             {
@@ -495,6 +599,16 @@ void bossMainloop(void)
         dynInitMemory();
         joyCheckStatusThreadSafe();
         lvlStageLoad(g_StageNum);
+#ifdef PORT
+        {
+            /* D929: what the level load left in the STAGE bank (XBLA route) */
+            extern s32 portDynGfxReserve(void);
+            if (portDynGfxReserve()) {
+                osSyncPrintf("D929: stage %d: STAGE bank after level load %d KB left\n",
+                             (s32)g_StageNum, (s32)(mempGetBankSizeLeft(MEMPOOL_STAGE) / 1024));
+            }
+        }
+#endif
         viInitBuffers();
         debmenuRefresh();
         waitForNextFrame();
@@ -513,7 +627,27 @@ void bossMainloop(void)
 
         while (g_MainStageNum < 0 || pendingGfx != 0)
         {
+#ifdef PORT
+            /* #92 perf probe (GE_PERFSTAT=1): game-thread busy time between
+             * waking for a message and blocking again (logic + DL build). */
+            {
+                static int pon = -1; static u32 tw = 0; static f64 busy = 0; static s32 n = 0;
+                if (pon < 0) pon = getenv("GE_PERFSTAT") != NULL;
+                if (pon) {
+                    u32 now = osGetCount();
+                    if (tw) { busy += (f64)(u32)(now - tw); n++; }
+                    if (n == 600) {
+                        fprintf(stderr, "PERFSTAT game-thread busy=%.2fms/msg (avg over 600 msgs)\n",
+                                busy / (f64)n / (f64)(OS_CPU_COUNTER / 1000));
+                        busy = 0; n = 0;
+                    }
+                }
+                osRecvMesg(&gfxFrameMsgQ, (OSMesg *)&localGfxFrameMsg, OS_MESG_BLOCK);
+                if (pon) tw = osGetCount();
+            }
+#else
             osRecvMesg(&gfxFrameMsgQ, (OSMesg *)&localGfxFrameMsg, OS_MESG_BLOCK);
+#endif
 
             switch (localGfxFrameMsg->gen.type)
             {
@@ -527,6 +661,21 @@ void bossMainloop(void)
 #endif
 
                     mainTickElapsed = (u32) (osGetCount() - copy_of_osgetcount_value_1);
+#ifdef PORT
+                    /* D1194 probe (GE_SKIPLOG=1): which gate drops a retrace --
+                     * the frame interval, or two gfx tasks still pending. */
+                    {
+                        static int sk = -1;
+                        if (sk < 0) sk = getenv("GE_SKIPLOG") != NULL;
+                        {   /* D1216: GE_CAMTRACE, every retrace */
+                            extern void portCamTrace(char kind, const char *fmt, ...);
+                            portCamTrace('R', "%u %u %u", (u32)mainTickElapsed, (u32)(MAIN_LOOP_TICK_INTERVAL), (u32)pendingGfx);
+                        }
+                        if (sk && (mainTickElapsed < MAIN_LOOP_TICK_INTERVAL || !(g_MainStageNum < 0 && pendingGfx < 2U)))
+                            fprintf(stderr, "SKIPLOG elapsed=%u (gate %u) pendingGfx=%u stage=%d\n",
+                                    (u32)mainTickElapsed, (u32)(MAIN_LOOP_TICK_INTERVAL), (u32)pendingGfx, (int)g_MainStageNum);
+                    }
+#endif
                     if (mainTickElapsed < MAIN_LOOP_TICK_INTERVAL)
                     {
                         // nothing to do.
@@ -552,7 +701,7 @@ void bossMainloop(void)
 
                             gdl = firstGdl = dynGetMasterDisplayList();
 
-#ifdef DEBUGMENU
+#if defined(DEBUGMENU)
                             //ported from pd beta, official way to open debug menu
 			                // If menu is open (?) or player has pressed C down + C up
 			                if (g_BossIsDebugMenuOpen || joyGetButtons(0, U_CBUTTONS | D_CBUTTONS) == (U_CBUTTONS | D_CBUTTONS)) {
@@ -563,16 +712,46 @@ void bossMainloop(void)
 			                } else if (joyGetButtons(0, START_BUTTON) == 0) {
                                 g_DebugMode = g_DebugHighlightedOption;
 			                } else
-#endif
-#ifndef DEBUGMENU
-                            if (g_BossIsDebugMenuOpen)
-#endif
                             {
 			                	joyStickXPos = joyGetStickX(0);
 			                	joyStickYPos = joyGetStickY(0);
 			                	joyButtons = joyGetButtons(0, ANY_BUTTON);
 			                	g_BossIsDebugMenuOpen = debug_menu_processor(joyStickXPos, joyStickYPos, joyButtons, joyGetButtonsPressedThisFrame(0, ANY_BUTTON));
 			                }
+#elif defined(PORT) && defined(LEFTOVERDEBUG) /* the debug-menu globals only exist with LEFTOVERDEBUG (not PAL) */
+                            // GE_DEBUGMENU=1 -- diagnostic-only: enable leftover debug-menu open
+                            // path (D243). Unset (default) reproduces the #ifndef DEBUGMENU
+                            // behavior below exactly -- no behavior change.
+                            static int ge_debugmenu = -1;
+                            if (ge_debugmenu < 0) ge_debugmenu = getenv("GE_DEBUGMENU") != NULL;
+                            if (ge_debugmenu && (g_BossIsDebugMenuOpen || joyGetButtons(0, U_CBUTTONS | D_CBUTTONS) == (U_CBUTTONS | D_CBUTTONS))) {
+                                joyStickXPos = joyGetStickX(0);
+                                joyStickYPos = joyGetStickY(0);
+                                joyButtons = joyGetButtons(0, ANY_BUTTON);
+                                g_BossIsDebugMenuOpen = debug_menu_processor(joyStickXPos, joyStickYPos, joyButtons, joyGetButtonsPressedThisFrame(0, ANY_BUTTON));
+                            } else if (ge_debugmenu && joyGetButtons(0, START_BUTTON) == 0) {
+                                g_DebugMode = g_DebugHighlightedOption;
+                            } else if (ge_debugmenu) {
+                                joyStickXPos = joyGetStickX(0);
+                                joyStickYPos = joyGetStickY(0);
+                                joyButtons = joyGetButtons(0, ANY_BUTTON);
+                                g_BossIsDebugMenuOpen = debug_menu_processor(joyStickXPos, joyStickYPos, joyButtons, joyGetButtonsPressedThisFrame(0, ANY_BUTTON));
+                            } else if (g_BossIsDebugMenuOpen)
+                            {
+                                joyStickXPos = joyGetStickX(0);
+                                joyStickYPos = joyGetStickY(0);
+                                joyButtons = joyGetButtons(0, ANY_BUTTON);
+                                g_BossIsDebugMenuOpen = debug_menu_processor(joyStickXPos, joyStickYPos, joyButtons, joyGetButtonsPressedThisFrame(0, ANY_BUTTON));
+                            }
+#else
+                            if (g_BossIsDebugMenuOpen)
+                            {
+			                	joyStickXPos = joyGetStickX(0);
+			                	joyStickYPos = joyGetStickY(0);
+			                	joyButtons = joyGetButtons(0, ANY_BUTTON);
+			                	g_BossIsDebugMenuOpen = debug_menu_processor(joyStickXPos, joyStickYPos, joyButtons, joyGetButtonsPressedThisFrame(0, ANY_BUTTON));
+			                }
+#endif
 
                             lvlManageMpGame();
                             shuffle_player_ids();
@@ -593,7 +772,41 @@ void bossMainloop(void)
                                 }
                             }
 
+#ifdef PORT
+                            /* D250: isolate DL-building cost (culling,
+                             * animation, scene traversal) from gfx_run's
+                             * software-RSP interpretation cost, measured
+                             * separately by libultra.c's "frame rendered in
+                             * us" (D193 already showed that one stays well
+                             * under budget while real fps still sags -- this
+                             * finds out whether lvlRender is where the rest
+                             * of the missing time goes). Env-gated, no-op
+                             * unless GE_D250 is set. */
+                            {
+                                static int gd250 = -1;
+                                static OSTime d250Sum = 0, d250WallStart = 0;
+                                static int d250N = 0;
+                                OSTime d250T0 = 0;
+                                if (gd250 < 0) gd250 = getenv("GE_D250") != NULL;
+                                if (gd250) d250T0 = osGetTime();
+#endif
                             gdl = lvlRender(gdl);
+#ifdef PORT
+                                if (gd250) {
+                                    OSTime now = osGetTime();
+                                    d250Sum += now - d250T0;
+                                    d250N++;
+                                    if (!d250WallStart) d250WallStart = now;
+                                    if (now - d250WallStart >= 1000000) {
+                                        fprintf(stderr,
+                                            "[D250] lvlRender avg=%lluus n=%d\n",
+                                            (unsigned long long)(d250Sum / (d250N ? d250N : 1)),
+                                            d250N);
+                                        d250Sum = 0; d250N = 0; d250WallStart = now;
+                                    }
+                                }
+                            }
+#endif
 
                             // Lets Visualise the Coverage Value used for Scilohete Anti-Ailising (edges)
                             // (done on the VI), also produces a cool looking linemode - providing AA is working.
@@ -667,8 +880,11 @@ void bossMainloop(void)
                             }
 
 #ifdef PORT
-                            rspReplyMsg = (OSMesg)(&localGfxDoneMsg);
-                            rspGfxTaskStart(firstGdl, gdl, 0, rspReplyMsg);
+                            /* D441 (census TOP-10 item 8): the reply message is a stack
+                             * local; routing its address through the s32 rspReplyMsg
+                             * truncates a 64-bit pointer (latent while the main thread's
+                             * stack sits below 2 GiB). Pass the pointer itself. */
+                            rspGfxTaskStart(firstGdl, gdl, 0, (OSMesg)&localGfxDoneMsg);
 #else
                             rspReplyMsg = (s32)(&localGfxDoneMsg);
                             rspGfxTaskStart(firstGdl, gdl, 0, (s32*)rspReplyMsg);
@@ -726,6 +942,12 @@ void bossMainloop(void)
  *     redirect to 70006950: A0=0x5A
  */
 void bossRunTitleStage(void) {
+#ifdef GE_ONLINE
+    /* D1072 H6 / D1091: every in-stage exit funnels here (death replay end,
+     * FADE_TO_TITLE, ...); the co-op host sends MISSION_END once per stage
+     * (no-op if bossReturnTitleStage / the abort already sent, or not co-op) */
+    netCoopMissionEndHost(-1);
+#endif
     bossSetLoadedStage(LEVELID_TITLE);
 }
 
@@ -774,6 +996,11 @@ void bossReturnTitleStage(void) {
     if ((bossGetStageNum() != LEVELID_CUBA) && (objectiveIsAllComplete() != 0x0)) {
         end_of_mission_briefing();
     }
+#ifdef GE_ONLINE
+    /* D1072 H6 / D1091: the co-op host freezes the statuses and sends MISSION_END
+     * before leaving the stage (no-op outside a co-op session) */
+    netCoopMissionEndHost(-1);
+#endif
     bossRunTitleStage();
 }
 

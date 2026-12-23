@@ -1,12 +1,8 @@
 #include <ultra64.h>
-#ifdef PORT
-#include "n64mem.h"
-/* D197: `imageoffset + globalbank_rdram_offset` is an N64 address into the
- * global image bank, the same sum GIMG_PTR builds in image_bank.c, so it needs
- * the window base before it can be dereferenced. */
-#define GIMG_HOSTP(off) ((u8 *)N64_TO_HOST(off))
+#if defined(PORT)
+#include "portaddr.h"
 #else
-#define GIMG_HOSTP(off) ((u8 *)(off))
+#define PORT_N64PTR(T, x) ((T *)(x))
 #endif
 #include "include/limits.h"
 #include <bondconstants.h>
@@ -47,6 +43,11 @@
 #include "gbi_extension.h"
 
 #ifdef PORT
+#include <stdlib.h>
+#include <stdio.h>
+#ifdef PORT
+#include "hudaspect.h"   /* D335 HUD alignment under native widescreen */
+#endif
 /* D102: the 1P weapon Model and its RW-data pool were punned onto
  * hand->field_B68 / hand->modeldatas; on x86-64 struct Model (0xE8) is too
  * big for that layout and modelInit() aliases objinst->datas onto the pool
@@ -56,6 +57,25 @@
 #else
 #define HAND_WEAPON_MODEL(h)   ((Model *)&(h)->field_B68)
 #define HAND_WEAPON_RWPOOL(h)  ((s32 *)&(h)->modeldatas)
+#endif
+
+#ifdef PORT
+/* D1006 A4 (XBLA, pre-approved inert hook; Dab gebeanFirstPersonHasRound): the HD rocket
+ * launcher carries its rocket in the tube. 1 when the hand whose weapon model this is has a
+ * rocket loaded and not yet fired; the HD gun is drawn with its round then, without it
+ * after, and GoldenEye's held rocket is not drawn over the gun's own. Called by the HD gun
+ * path (xblapropsdraw.c); 0 for every model but a hand's. */
+int portGunRocketLoaded(const void *model)
+{
+    s32 h;
+    for (h = 0; h < 2; h++) {
+        struct hand *hp = &g_CurrentPlayer->hands[h];
+        if ((const void *)HAND_WEAPON_MODEL(hp) == model)
+            return hp->rocket != NULL && hp->firedrocket == 0;
+    }
+    return 0;
+}
+extern int xblagunHasRound(const void *model);
 #endif
 
 
@@ -91,6 +111,10 @@ extern u32 D_80035CC0;
 extern u32 D_80035D00;
 extern u32 D_80035D04[];
 extern u32 D_80035EA4;
+#ifdef PORT
+extern u32 D_80035EA8;
+extern u32 D_80035EAC;
+#endif
 extern u32 watchControllerButtonBases[];
 extern GunModelFileRecord gitem_structs[];
 extern struct gun_trigger_state g_ZeroTriggerState;
@@ -507,6 +531,16 @@ void gunUpdateAndFire(GUNHAND handnum)
         gunofs.y += g_CurrentPlayer->ducking_height_offset / (-100.0f);
         gunofs.z += (3.0f * g_CurrentPlayer->ducking_height_offset) / (-100.0f);
 
+#ifdef PORT
+        /* D334: a native-widescreen window counts as the N64's 16:9 ratio for
+         * the rocket launcher's lowered viewmodel (>= 16:10 treated as wide). */
+        extern f32 portNativeAspect(void);
+        if ((item == ITEM_ROCKETLAUNCH) && portNativeAspect() >= 1.55f)
+        {
+            gunofs.y -= 3.0f;
+        }
+        else
+#endif
         if ((item == ITEM_ROCKETLAUNCH) && (((cur_player_get_screen_setting() == SCREEN_SIZE_WIDESCREEN) || (cur_player_get_screen_setting() == SCREEN_SIZE_CINEMA)) || (get_screen_ratio() == SCREEN_RATIO_16_9)))
         {
             gunofs.y -= 3.0f;
@@ -615,6 +649,47 @@ void gunUpdateAndFire(GUNHAND handnum)
     {
         hand->field_87F = 0;
     }
+
+#ifdef PORT
+    /* GE_DVM=1 — triage the missing 1P weapon viewmodel (D115 item #5 /
+     * docs/dev/VIEWMODEL-RESEARCH.md). One BUNKER1 run with a pistol in hand
+     * dumps the field_87F show/hide gate terms + the model-setup pointers,
+     * rate-limited ~1/s per hand. Env-gated, zero behaviour change.
+     *   87F==0 with gunHwoi==0        -> suspect #1 (Gun_hand_without_item gate;
+     *                                    inv/hitem/f2A44 show which term diverged)
+     *   87F!=0 but numRec > 192       -> suspect #2 (RW pool overrun)
+     *   87F!=0 but RootNode NULL/wild -> suspect #3 (stale copy_of_body_obj_header)
+     *   87F!=0, RootNode sane         -> defect is downstream in subdraw/drawjointlist */
+    {
+        static int dvm = -1;
+        static u32 dvm_last[2] = {0, 0};
+        if (dvm < 0) dvm = getenv("GE_DVM") != NULL;
+        if (dvm && handnum < 2) {
+            u32 now = (u32)(osGetTime() / 1000000);
+            if (now != dvm_last[handnum]) {
+                struct player *pl = g_CurrentPlayer;
+                ModelFileHeader *dh = &pl->copy_of_body_obj_header[handnum];
+                dvm_last[handnum] = now;
+                fprintf(stderr,
+                    "[DVM] hand=%d item=%d 87F=%d | hdrLine=%d showFP=%d hideHand=%d "
+                    "actState=%d ittype=%d ammo=%d | gunHwoi=%d inv=%d hitem=%d f2A44=%d\n",
+                    handnum, item, (s32)hand->field_87F,
+                    get_ptr_weapon_model_header_line(item) != 0,
+                    bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_SHOW_FIRST_PERSON),
+                    bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_HIDE_FIRST_PERSON_HAND),
+                    (s32)hand->weapon_action_state, get_itemtype_in_hand(handnum),
+                    (s32)hand->weapon_ammo_in_magazine,
+                    Gun_hand_without_item(handnum),
+                    pl->hand_invisible[handnum], (s32)pl->hand_item[handnum],
+                    (s32)pl->field_2A44[handnum]);
+                fprintf(stderr,
+                    "[DVM]   hdr=%p RootNode=%p Skeleton=%p Switches=%p numMtx=%d numRec=%d (pool=192 words)\n",
+                    (void *)dh, (void *)dh->RootNode, (void *)dh->Skeleton,
+                    (void *)dh->Switches, (s32)dh->numMatrices, (s32)dh->numRecords);
+            }
+        }
+    }
+#endif
 
     if (hand->field_87F != 0)
     {
@@ -1537,7 +1612,26 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
     s32 handnum;
     Model *model;
  
+#ifdef PORT
+    /* D215: the N64 read `renderdata = *(ModelRenderData *)&D_80035CC0;` is a
+     * reinterpret across three separately-declared adjacent .data globals —
+     * `u32 D_80035CC0 = 0;` immediately followed by
+     * `u32 D_80035CC4[] = {1, 3, 0, 0, ...};` (see gun.c) — so on N64 it yields
+     * exactly { basemtx=0, zbufferenabled=1, flags=3, everything-else=0 }.
+     * On x86-64 it breaks twice over: `ModelRenderData`'s pointer members
+     * (`basemtx`, `gdl`, `mtxlist`) widen 4->8 B so `flags` is no longer at
+     * struct offset 8, and the C standard does not guarantee those two globals
+     * are laid out adjacently or in declaration order. Measured result:
+     * `renderdata.flags == 0`, which gates every 1P weapon-model DL node off in
+     * `modelRenderNodeGundl` (`flags & 1`) — the whole "no gun visible while
+     * playing" bug. Reproduce the N64 field values directly. ABI/layout only
+     * (D3x class), no logic change. */
+    renderdata = (ModelRenderData){0};
+    renderdata.zbufferenabled = TRUE;
+    renderdata.flags = 3;
+#else
     renderdata = *(ModelRenderData *)&D_80035CC0;
+#endif
  
     for (handnum = 0; handnum != 2; handnum++) 
     {
@@ -1597,11 +1691,17 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
         if (item == ITEM_ROCKETLAUNCH && handptr->rocket != NULL) 
         {
             model = handptr->rocket->model;
- 
-            subdraw(&renderdata, model);
-            bondviewTransformManyPosToViewMatrix(model->render_pos, model->obj->numMatrices);
- 
-            if (handptr->firedrocket != 0) 
+
+#ifdef PORT
+            /* D1006 A4: the HD launcher has its rocket in the tube: do not hang GoldenEye's in the mouth too */
+            if (!(handptr->firedrocket == 0 && xblagunHasRound(HAND_WEAPON_MODEL(handptr))))
+#endif
+            {
+                subdraw(&renderdata, model);
+                bondviewTransformManyPosToViewMatrix(model->render_pos, model->obj->numMatrices);
+            }
+
+            if (handptr->firedrocket != 0)
             {
                 handptr->rocket = NULL;
             }
@@ -1621,9 +1721,31 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
             }
         }
  
+#ifdef PORT
+        /* GE_DVM=1: D215 verification probe — how many gfx commands the 1P
+         * weapon model's subdraw() actually emits. Pre-fix this was 1 (just the
+         * gSPSegment); a healthy weapon DL is ~150. Rate-limited ~1/s/hand. */
+        Gfx *dvm_before = renderdata.gdl;
+#endif
         subdraw(&renderdata, HAND_WEAPON_MODEL(handptr));
         gdl = renderdata.gdl;
- 
+#ifdef PORT
+        {
+            static int dvmr = -1;
+            static u32 dvmr_last[2] = {0, 0};
+            if (dvmr < 0) dvmr = getenv("GE_DVM") != NULL;
+            if (dvmr && handnum < 2) {
+                u32 now = (u32)(osGetTime() / 1000000);
+                if (now != dvmr_last[handnum]) {
+                    dvmr_last[handnum] = now;
+                    fprintf(stderr, "[DVMr] hand=%d item=%d 87F=%d cmds_emitted=%ld cull=%d\n",
+                            handnum, item, (s32)handptr->field_87F,
+                            (long)(renderdata.gdl - dvm_before), renderdata.cullmode);
+                }
+            }
+        }
+#endif
+
         if (bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_MIRROR_DUAL) != 0) 
         {
             gSPClearGeometryMode(gdl++, G_CULL_BOTH);
@@ -1646,7 +1768,21 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
 
 Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf *mtx, s32 arg3, s32 arg4)
 {
+#ifdef PORT
+    /* D264 (ABI/layout class, cf. D140): on N64 this 64-byte copy spans two
+     * adjacent globals — D_80035D00 (zero) and D_80035D04 {1, 3, 0..} — i.e.
+     * the ModelRenderData template documented above D_80035D00 in gun.c
+     * (zbufferenabled=TRUE, flags=3, rest zero; CULLMODE_BOTH is 0). The PC
+     * link puts them in separate .bss/.data sections, so the read was all
+     * zeros: flags==0 gates every geometry node in subdraw() and the watch
+     * item preview emitted nothing. Use the explicit template (identical
+     * values to the N64 ROM bytes). */
+    ModelRenderData renderdata = {0};
+    renderdata.zbufferenabled = TRUE;
+    renderdata.flags = 3;
+#else
     ModelRenderData renderdata = *((ModelRenderData *) (&D_80035D00));
+#endif
     ModelHeader model;
     u8 spb8[0x80];
     s32 padb4;
@@ -1940,7 +2076,21 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
     struct coord3d coord_node12_pos;
     struct coord3d coord_node12_base;
 
+#ifdef PORT
+    /* D290 (ABI/layout class; same pattern as D264 above): on N64 this
+     * 64-byte copy starts at the last word of D_80035D04 (0) and runs into
+     * watchControllerButtonBases {1, 3, 0..} (gun.c), i.e. the same
+     * ModelRenderData template as D264: basemtx=NULL, zbufferenabled=TRUE,
+     * flags=3, rest zero. On PC the struct is wider (8-byte pointers) and the
+     * globals are not laid out at those byte offsets, so flags read 0 and
+     * subdraw() skipped every node: the watch control-options page showed
+     * its labels but no controller model. Use the explicit template. */
+    renderdata = (ModelRenderData){0};
+    renderdata.zbufferenabled = TRUE;
+    renderdata.flags = 3;
+#else
     renderdata = *(ModelRenderData *)((u8 *)D_80035D04 + 0x3c);
+#endif
 
     sub_GAME_7F05DA8C(GUNRIGHT, 0x55);
 
@@ -2002,7 +2152,13 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
 
     for (i = 0; i < objheader->numMatrices; i++)
     {
+#ifdef PORT
+        /* D290: N64 does this pointer math through a u32 cast, which truncates a
+         * 64-bit pointer (fatal once the pool sits above 4 GB, e.g. Linux PIE). */
+        matrix_4x4_copy((Mtxf *)((u8 *)modelstack.render_pos + i * sizeof(Mtxf)), &sp41c);
+#else
         matrix_4x4_copy((u32)modelstack.render_pos + i * sizeof(Mtxf), &sp41c);
+#endif
         matrix_4x4_f32_to_s32(&sp41c, &modelstack.render_pos[i]);
     }
 
@@ -2237,7 +2393,13 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
 
         for (i = 0; i < objheader->numMatrices; i++)
         {
+#ifdef PORT
+            /* D290: N64 does this pointer math through a u32 cast, which truncates a
+             * 64-bit pointer (fatal once the pool sits above 4 GB, e.g. Linux PIE). */
+            matrix_4x4_copy((Mtxf *)((u8 *)modelstack.render_pos + i * sizeof(Mtxf)), &sp41c);
+#else
             matrix_4x4_copy((u32)modelstack.render_pos + i * sizeof(Mtxf), &sp41c);
+#endif
             matrix_4x4_f32_to_s32(&sp41c, &modelstack.render_pos[i]);
         }
 
@@ -2589,6 +2751,24 @@ void sub_GAME_7F0649D8(enum GUNHAND hand)
 /**
  * Address: 7F064B28
  */
+#ifdef PORT
+/* D451 (D427 follow-up): automatic-fire gate measured in TICKS, not frames.
+ * The D427 fix scaled the modulus by (g_ClockTimer >= 2 ? 1 : 2) and kept the
+ * frame counter field_88C, so at an unsteady frame rate (clock flipping 1<->2)
+ * the window flips between rate and 2*rate frames and shots fire early/jittery.
+ * field_890 is the tick accumulator (+= g_ClockTimer per call, reset together
+ * with field_88C), so "a multiple of P ticks was crossed this call" is stateless
+ * and exact on average at any pacing: P = 2 ticks * rate = what the console's
+ * 2-tick frames gave. First frame (88C == 0) still fires, as before. */
+static int d427Gate(struct hand *h, s32 rate)
+{
+    s32 P = rate * 2;
+    s32 t1 = (s32) h->field_890;
+    s32 t0 = t1 - g_ClockTimer;
+    return (h->field_88C == 0) || (P > 0 && (t1 / P) != (t0 / P));
+}
+#endif
+
 void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 {
 #if defined(VERSION_US)
@@ -2634,7 +2814,11 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     struct PropRecord *temp_v0_8;
     Weapon1PTransformKeyframe *sp74;
     f32 temp_f0_2;
+#ifdef PORT
+    Weapon1PTransformKeyframe *var_a0_2; /* D454: see EU arm */
+#else
     u32 var_a0_2;
+#endif
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -2690,7 +2874,11 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     Weapon1PTransformKeyframe *sp74;
     struct PropRecord *temp_v0_8;
     f32 temp_f0_2;
+#ifdef PORT
+    Weapon1PTransformKeyframe *var_a0_2; /* D454: see EU arm */
+#else
     u32 var_a0_2;
+#endif
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -2745,7 +2933,14 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     Weapon1PTransformKeyframe *sp74;
     struct PropRecord *temp_v0_8;
     f32 temp_f0_2;
+#ifdef PORT
+    /* D454: was u32, which truncates the exe-data address of D_80034CA4/E0C
+     * (PE image base 0x140000000) before gunSample1PTransform; knife slash
+     * crashed on Windows. Pointer-width ABI fix only. */
+    Weapon1PTransformKeyframe *var_a0_2;
+#else
     u32 var_a0_2;
+#endif
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -3094,7 +3289,20 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                         && (currentPlayerGetIsAiming() == 0)
                         && (((s32) handptr->volley % 3) != 0)))
                 {
+                    #ifdef PORT
+                    /* D427 (#114): field_88C counts RENDERED frames and the
+                     * automatic-fire cadence is 88C % AutomaticFiringRate. The N64
+                     * renders ~2 ticks per frame; the port at 60 fps gives 1, so
+                     * every automatic gun fired 2-3x faster in wall time. Scale the
+                     * modulus so it spans the same number of TICKS the console's
+                     * 2-tick frames did (identical to N64 at >= 2 ticks/frame).
+                     * Only this gate changes: 88C itself and every other 88C==0
+                     * "first frame" gate stay per-frame, and animation time
+                     * (field_890) stays tick-scaled. */
+                    if (d427Gate(handptr, bondwalkItemGetAutomaticFiringRate(var_s1)))
+#else
                     if (((s32) handptr->field_88C % bondwalkItemGetAutomaticFiringRate(var_s1)) == 0)
+#endif
                     {
                         if ((getPlayerCount() == 1) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
                         {
@@ -3174,7 +3382,19 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                     if ((g_CurrentPlayer->hands[1 - hand].field_A50 != g_GlobalTimer)
                         && (handptr->field_A4C < g_GlobalTimer))
                     {
+#ifdef PORT
+                        /* D432 (#114 follow-up): this gate compares against g_GlobalTimer
+                         * every gun tick. On the N64 (2 ticks/frame) it is only evaluated
+                         * every second tick, so the next sound lands on the first frame
+                         * boundary after rate+1 ticks: rate 4 -> 6, rate 3 -> 4. At 1
+                         * tick/frame the port let it fire after exactly rate+1 (5 for the
+                         * AK47), which, once D427 moved the shots to 6 ticks, made shot
+                         * and sound drift apart ("off"). Round the offset to odd (rate|1)
+                         * so the gate opens on the same even boundary the console used. */
+                        handptr->field_A4C = ((s32) bondwalkItemGetSoundTriggerRate(var_s1) | ((g_ClockTimer >= 2) ? 0 : 1)) + g_GlobalTimer;
+#else
                         handptr->field_A4C = bondwalkItemGetSoundTriggerRate(var_s1) + g_GlobalTimer;
+#endif
                         sp1B4 = 1;
                     }
                 }
@@ -3267,21 +3487,21 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             weapon_stats = get_ptr_item_statistics(var_s1);
 
 #if defined(VERSION_US)
-            sp1A4 = weapon_stats->b44[0];
-            sp1A0 = weapon_stats->b44[1];
+            sp1A4 = WS_B44(weapon_stats, 0);
+            sp1A0 = WS_B44(weapon_stats, 1);
 #endif
 #if defined(VERSION_JP)
-            sp1A4 = weapon_stats->b44[0];
-            sp1A0 = weapon_stats->b44[1];
-            stat_2 = weapon_stats->b44[2];
-            stat_3 = weapon_stats->b44[3];
+            sp1A4 = WS_B44(weapon_stats, 0);
+            sp1A0 = WS_B44(weapon_stats, 1);
+            stat_2 = WS_B44(weapon_stats, 2);
+            stat_3 = WS_B44(weapon_stats, 3);
             stat_4 = weapon_stats->SingleFiringRate;
 #endif
 #if defined(VERSION_EU)
-            sp1A4 = ((s32)weapon_stats->b44[0] * 50) / 60;
-            sp1A0 = ((s32)weapon_stats->b44[1] * 50) / 60;
-            stat_2 = ((s32)weapon_stats->b44[2] * 50) / 60;
-            stat_3 = ((s32)weapon_stats->b44[3] * 50) / 60;
+            sp1A4 = ((s32)WS_B44(weapon_stats, 0) * 50) / 60;
+            sp1A0 = ((s32)WS_B44(weapon_stats, 1) * 50) / 60;
+            stat_2 = ((s32)WS_B44(weapon_stats, 2) * 50) / 60;
+            stat_3 = ((s32)WS_B44(weapon_stats, 3) * 50) / 60;
             stat_4 = weapon_stats->SingleFiringRate * 50 / 60;
 #endif
 
@@ -3311,19 +3531,19 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                 && (handptr->weapon_hold_time != 0)
 
 #if defined(VERSION_US)
-                && (handptr->field_890 >= weapon_stats->b44[2])
+                && (handptr->field_890 >= WS_B44(weapon_stats, 2))
 #endif
 #if defined(VERSION_JP) ||  defined(VERSION_EU)
                 && (handptr->field_890 >= stat_2)
 #endif
 
-                && (weapon_stats->b44[3] >= 0)
+                && (WS_B44(weapon_stats, 3) >= 0)
 
 #if defined(VERSION_US)
                 // HACK: registers are swapped
                 // addu a1, v1, a0
-                && (handptr->field_890 + weapon_stats->b44[3] < (0,sp1A4) + sp1A0)
-                && (handptr->field_890 + weapon_stats->b44[3] >= (s32)weapon_stats->b44[2])
+                && (handptr->field_890 + WS_B44(weapon_stats, 3) < (0,sp1A4) + sp1A0)
+                && (handptr->field_890 + WS_B44(weapon_stats, 3) >= (s32)WS_B44(weapon_stats, 2))
 #endif
 #if defined(VERSION_JP) ||  defined(VERSION_EU)
                 && (handptr->field_890 + stat_3 < sp1A4 + sp1A0)
@@ -3335,7 +3555,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                 handptr->field_890 = 0;
                 handptr->field_88C = 0;
 #if defined(VERSION_US)
-                handptr->field_8A8 = weapon_stats->b44[3];
+                handptr->field_8A8 = WS_B44(weapon_stats, 3);
 #endif
 #if defined(VERSION_JP) ||  defined(VERSION_EU)
                 handptr->field_8A8 = stat_3;
@@ -3967,11 +4187,19 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             || (handptr->weapon_action_state == GUN_ANIM_STATE_KNIFE_SLASH1_STRIKE)
             || (handptr->weapon_action_state == GUN_ANIM_STATE_KNIFE_SLASH1_RECOVER))
         {
+#ifdef PORT
+            var_a0_2 = (Weapon1PTransformKeyframe *) D_80034CA4;
+#else
             var_a0_2 = D_80034CA4;
+#endif
         }
         else
         {
+#ifdef PORT
+            var_a0_2 = (Weapon1PTransformKeyframe *) D_80034E0C;
+#else
             var_a0_2 = D_80034E0C;
+#endif
         }
 
         if (gunSample1PTransform(var_a0_2, sp88, &handptr->field_8EC, hand) != 0)
@@ -4846,6 +5074,33 @@ void sub_GAME_7F067FBC(f32 turn_x, f32 turn_y)
     gunaimdamp = item_stats->AimLockSpeed;
 #endif
 
+#ifdef PORT
+    /* Defined in port/src/input.c. Declared here rather than including
+     * port/include/input.h, which pulls in SDL types game code cannot see --
+     * the same pattern other game files use for port functions. */
+    extern int portMouseAimPdGetTurn(f32 *tx, f32 *ty);
+
+    /* Input.PdMouseAim (findings D332): PD's mouse-aim model.
+     *
+     * PD chooses its crosshair damp PER INPUT DEVICE -- its mouse path calls
+     * bgunSwivelWithDamp(x, y, 0.01f) while its stick path uses ~0.945. GE has
+     * one damp for both, and the weapon's CrosshairSpeed (~0.8) is a stick
+     * value: the integrator is what smooths a stick. With a mouse that slow
+     * integrator is what makes the drawn crosshair step, because the port
+     * writes once per input poll while the game damps once per sim tick -- the
+     * displayed value is write*damp^k with k varying (D332). At 0.01 the input
+     * dominates and k stops mattering.
+     *
+     * The port supplies the turn; PD does the same from its own game files
+     * (bondmove.c/bondgun.c, behind #ifndef PLATFORM_N64) calling port
+     * functions. Identity when Input.PdMouseAim is off, and the N64 build
+     * never sees any of it. Behavioural hook, not the ABI exception:
+     * Rule-2 sign-off given by the maintainer 2026-09-23. */
+    if (portMouseAimPdGetTurn(&turn_x, &turn_y)) {
+        guncrossdamp = 0.01f;
+    }
+#endif
+
     caclulate_gun_crosshair_position_rotation(turn_x, turn_y, guncrossdamp, gunaimdamp);
 }
 
@@ -5125,7 +5380,16 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         return;
     }
  
+#ifdef PORT
+    /* D491: N64 reads rot across the adjacent globals D_80035EA4/A8/AC (gun.c,
+     * all zero); mingw lays them out in reverse, so y/z came from
+     * g_ZeroTriggerState. Read the named globals. Layout only (porting-notes D5). */
+    rot.x = *(f32 *) &D_80035EA4;
+    rot.y = *(f32 *) &D_80035EA8;
+    rot.z = *(f32 *) &D_80035EAC;
+#else
     rot = *((coord3d *) (&D_80035EA4));
+#endif
     casing->floor_y_pos = floor_y_pos;
  
     if (((((weaponid == ITEM_WPPK) || (weaponid == ITEM_WPPKSIL)) || (weaponid == ITEM_TT33)) || (weaponid == ITEM_SILVERWPPK)) || (weaponid == ITEM_GOLDWPPK))
@@ -5442,7 +5706,16 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         return;
     }
  
+#ifdef PORT
+    /* D491: N64 reads rot across the adjacent globals D_80035EA4/A8/AC (gun.c,
+     * all zero); mingw lays them out in reverse, so y/z came from
+     * g_ZeroTriggerState. Read the named globals. Layout only (porting-notes D5). */
+    rot.x = *(f32 *) &D_80035EA4;
+    rot.y = *(f32 *) &D_80035EA8;
+    rot.z = *(f32 *) &D_80035EAC;
+#else
     rot = *((coord3d *) (&D_80035EA4));
+#endif
     casing->floor_y_pos = floor_y_pos;
  
     if (((((weaponid == ITEM_WPPK) || (weaponid == ITEM_WPPKSIL)) || (weaponid == ITEM_TT33)) || (weaponid == ITEM_SILVERWPPK)) || (weaponid == ITEM_GOLDWPPK))
@@ -5646,7 +5919,19 @@ void sub_GAME_7F068EC4(CasingRecord *casing, Gfx **gdl)
     ModelFileHeader *model_header = casing->header;
     RenderPosView   *model_matrices = dynAllocate(model_header->numMatrices * sizeof(RenderPosView));
     ModelHead        model;
+#ifdef PORT
+    /* D331 (ABI/layout class; D264/D290 pattern): g_DefaultCasingModelRenderData
+     * is a u32[15] {0, 1, 3, 0..} holding the N64 ModelRenderData template
+     * (basemtx NULL, zbufferenabled TRUE, flags 3). Read as the PC struct
+     * (8-byte basemtx) it gives zbufferenabled 3 / flags 0 -- subdraw() then
+     * draws nothing, so ejected shell casings were invisible -- and the read
+     * runs past the 60-byte array. Use the explicit template. */
+    ModelRenderData  render_data = {0};
+    render_data.zbufferenabled = TRUE;
+    render_data.flags = 3;
+#else
     ModelRenderData  render_data = *(ModelRenderData *)g_DefaultCasingModelRenderData;
+#endif
     Mtxf             casing_model_mtx;
     s32              axis_offset;
     s32              matrix_translation_in_range = TRUE;
@@ -6024,9 +6309,17 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
     s32 rightx;
     s32 reserveammo;
     s32 magammo;
+#ifdef PORT
+    uintptr_t imageoffset_r;
+#else
     u32 imageoffset_r;
+#endif
     s32 textwidth_r;
+#ifdef PORT
+    uintptr_t imageoffset_l;
+#else
     u32 imageoffset_l;
+#endif
     s32 textwidth_l;
 
     if (g_CurrentPlayer->gunammooff == 0)
@@ -6052,6 +6345,11 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                 rightx = 109;
             }
 
+#ifdef PORT
+            /* D335: right-hand ammo anchors to the right edge (native widescreen). */
+            PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_RIGHT);
+            PORT_HUD_SCALE(gdl, viGetViewLeft() + viGetViewWidth(), viGetViewTop() + viGetViewHeight());   /* D226 */
+#endif
             if (weapon_right != ITEM_UNARMED)
             {
                 ammotype = get_ammo_type_for_weapon(weapon_right);
@@ -6067,14 +6365,14 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     if (imageoffset_r != 0)
                     {
                         imageoffset_r += globalbank_rdram_offset;
-                        gdl = set_rgba_redirect_generate_microcode(gdl, GIMG_HOSTP(imageoffset_r), (getPlayer_c_screenleft() + getPlayer_c_screenwidth()) - (f32)rightx, -1.0f,
+                        gdl = set_rgba_redirect_generate_microcode(gdl, PORT_N64PTR(u8, imageoffset_r), (getPlayer_c_screenleft() + getPlayer_c_screenwidth()) - (f32)rightx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 0,
 #else
                             (viGetViewTop() + viGetViewHeight()) - 20, 0,
 #endif
                             ammo_related[ammotype].IconYOffset, 1);
-                        textwidth_r = (GIMG_HOSTP(imageoffset_r))[4];
+                        textwidth_r = (PORT_N64PTR(u8, imageoffset_r))[4];
                     }
 
                     gdl = microcode_constructor(gdl);
@@ -6118,6 +6416,12 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                 }
             }
 
+#ifdef PORT
+            /* D335: left-hand (dual-wield) ammo anchors to the left edge. */
+            PORT_HUD_SCALE_END(gdl);
+            PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_LEFT);
+            PORT_HUD_SCALE(gdl, viGetViewLeft(), viGetViewTop() + viGetViewHeight());   /* D226 */
+#endif
             if (weapon_left != ITEM_UNARMED)
             {
                 ammotype = get_ammo_type_for_weapon(weapon_left);
@@ -6133,14 +6437,14 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     if (imageoffset_l != 0)
                     {
                         imageoffset_l += globalbank_rdram_offset;
-                        gdl = set_rgba_redirect_generate_microcode(gdl, GIMG_HOSTP(imageoffset_l), getPlayer_c_screenleft() + (f32)leftx, -1.0f,
+                        gdl = set_rgba_redirect_generate_microcode(gdl, PORT_N64PTR(u8, imageoffset_l), getPlayer_c_screenleft() + (f32)leftx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 1,
 #else
                             (viGetViewTop() + viGetViewHeight()) - 20, 1,
 #endif
                             ammo_related[ammotype].IconYOffset, 1);
-                        textwidth_l = (GIMG_HOSTP(imageoffset_l))[4];
+                        textwidth_l = (PORT_N64PTR(u8, imageoffset_l))[4];
                     }
 
                     gdl = microcode_constructor(gdl);
@@ -6186,6 +6490,10 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
         }
     }
 
+#ifdef PORT
+    PORT_HUD_SCALE_END(gdl);
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
     return gdl;
 }
 
@@ -6200,7 +6508,11 @@ Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl)
     s32 ammotype;
     s32 reserveammo;
     s32 magammo;
+#ifdef PORT
+    uintptr_t imageoffset;
+#else
     u32 imageoffset;
+#endif
     s32 textwidth;
     s32 pad;
 
@@ -6227,12 +6539,12 @@ Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl)
 
                 // Draw the ammo icon
 #if defined(VERSION_EU)
-                gdl = set_rgba_redirect_generate_microcode(gdl, GIMG_HOSTP(imageoffset), 200.0f, 208.0f, (viGetViewTop() + viGetViewHeight()) - 30, 0, ammo_related[ammotype].IconYOffset, 1);
+                gdl = set_rgba_redirect_generate_microcode(gdl, PORT_N64PTR(u8, imageoffset), 200.0f, 208.0f, (viGetViewTop() + viGetViewHeight()) - 30, 0, ammo_related[ammotype].IconYOffset, 1);
 #else
-                gdl = set_rgba_redirect_generate_microcode(gdl, GIMG_HOSTP(imageoffset), 200.0f, 180.0f, (viGetViewTop() + viGetViewHeight()) - 20, 0, ammo_related[ammotype].IconYOffset, 1);
+                gdl = set_rgba_redirect_generate_microcode(gdl, PORT_N64PTR(u8, imageoffset), 200.0f, 180.0f, (viGetViewTop() + viGetViewHeight()) - 20, 0, ammo_related[ammotype].IconYOffset, 1);
 #endif
 
-                textwidth = (GIMG_HOSTP(imageoffset))[4];
+                textwidth = (PORT_N64PTR(u8, imageoffset))[4];
             }
 
             gdl = microcode_constructor(gdl);
@@ -6302,16 +6614,55 @@ void gunDrawSight(s32 *gdl) {
      * stack as the pointer high word → wild `gdl` write in texSetRenderMode
      * when the player raises the crosshair (right-mouse aim). §A. */
     Gfx *sp54;
+    /* D373/D381: opt-in hide/colour/size/style. With the defaults the
+     * original red sprite, 16-unit half-size, and N64 combiner are intact.
+     * Non-PORT builds keep the original literals and control flow. */
+    extern s32 portCrosshairHide;
+    extern void portCrosshairTint(s32 *r, s32 *g, s32 *b);
+    extern void portCrosshairApplyTintCombine(Gfx *envCommand);
+    extern int portCrosshairStyle(void);
+    extern float portCrosshairScale(void);
+    extern struct sImageTableEntry *betacrosshairimage;
+    struct sImageTableEntry *sightimage;
+    s32 crosshair_r, crosshair_g, crosshair_b;
 #else
     s32 sp54;
 #endif
     f32 xypos[2];
     f32 halfedxy[2];
 
-    if ((g_CurrentPlayer->gunsightmode == 0) && (g_CurrentPlayer->mpmenuon == FALSE)) {
 #ifdef PORT
+    /* D436: opt-in persistent sight. With Video.CrosshairPersistent the
+     * NOTAIMING reason is ignored so the sprite is also drawn in hipfire, at
+     * the same crosshair_angle the shots use. Every other reason (Sight
+     * option / MP sight policy, cutscene, damage) and the MP menu still hide
+     * it. Default off = the N64 test. */
+    extern int portCrosshairPersistent(void);
+    s32 sightmode = g_CurrentPlayer->gunsightmode
+        & ~(portCrosshairPersistent() ? GUNSIGHTREASON_NOTAIMING : 0);
+    if ((sightmode == 0) && (g_CurrentPlayer->mpmenuon == FALSE)) {
+#else
+    if ((g_CurrentPlayer->gunsightmode == 0) && (g_CurrentPlayer->mpmenuon == FALSE)) {
+#endif
+#ifdef PORT
+        if (portCrosshairHide)
+            return;
+        portCrosshairTint(&crosshair_r, &crosshair_g, &crosshair_b);
+        sightimage = portCrosshairStyle() && betacrosshairimage
+            ? betacrosshairimage : crosshairimage;
         sp54 = *(Gfx **)gdl;
-        texSelect(&sp54, crosshairimage, 4, 0, 0);
+        if (portCrosshairScale() != 1.0f) {
+            /* D570: a scaled sprite's edge pixels sample past the last texel row/
+             * column; with the sight's WRAP tile flags the filter then blended
+             * in the opposite edge (a faint copy of the top bar's tip under the
+             * bottom bar). Clamp only when scaled: 100% keeps the original list. */
+            struct sImageTableEntry clamped = *sightimage;
+            clamped.flagsS = G_TX_NOMIRROR | G_TX_CLAMP;
+            clamped.flagsT = G_TX_NOMIRROR | G_TX_CLAMP;
+            texSelect(&sp54, &clamped, 4, 0, 0);
+        } else {
+            texSelect(&sp54, sightimage, 4, 0, 0);
+        }
 #else
         sp54 = *gdl;
         texSelect(&sp54, crosshairimage, 4, 0, 0);
@@ -6321,14 +6672,39 @@ void gunDrawSight(s32 *gdl) {
         xypos[1] = g_CurrentPlayer->crosshair_angle.f[1];
         halfedxy[0] = 16.0f;
         halfedxy[1] = 16.0f;
+#ifdef PORT
+        /* Opt-in size changes only the sprite footprint, never the aim point,
+         * texture dimensions, or the N64/default display list. */
+        halfedxy[0] *= portCrosshairScale();
+        halfedxy[1] *= portCrosshairScale();
+#endif
 
+#ifdef PORT
+        /* D334: native widescreen generalises the N64 16:9 sprite fix
+         * (x0.75 = (4/3)/(16/9)) to the window aspect, so the crosshair
+         * sprite isn't stretched by the canvas-to-window mapping. */
+        extern f32 portNativeAspect(void);
+        if (portNativeAspect() > 0.0f) {
+            halfedxy[0] = halfedxy[0] * ((4.0f / 3.0f) / portNativeAspect());
+        } else
+#endif
         if (get_screen_ratio() == SCREEN_RATIO_16_9) {
             halfedxy[0] = halfedxy[0] * 0.75f;
         }
 #ifdef VERSION_EU
         halfedxy[1] = halfedxy[1] * g_GunSightAspectRatio;
 #endif
+#ifdef PORT
+        gDPNoOpTag(sp54++, 0x47455848);   /* D1216: the sight's rectangle follows (gfx_pc.cpp blends it between ticks) */
+        Gfx *envCommand = sp54;
+        display_image_at_position(&sp54, &xypos, &halfedxy, 0x20, 0x20, 0, 0, 1, crosshair_r, crosshair_g, crosshair_b, 0x6E, (sightimage->level > 0), 0);
+        /* D379: only recoloured reticles use the texture-alpha silhouette.
+         * Original (the default) keeps the N64 G_CC_FADEA commands. */
+        portCrosshairApplyTintCombine(envCommand);
+        gDPNoOpTag(sp54++, 0x47455845);   /* D1216: end of the sight */
+#else
         display_image_at_position(&sp54, &xypos, &halfedxy, 0x20, 0x20, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0x6E, (crosshairimage->level > 0), 0);
+#endif
 #ifdef PORT
         *(Gfx **)gdl = sp54;
 #else

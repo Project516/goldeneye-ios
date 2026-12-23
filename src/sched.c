@@ -331,7 +331,7 @@ void __scHandleRetrace(OSSched *sc) {
             __scExec(sc, sp, dp);
     }
     for (client = sc->clientList; client != 0; client = client->next) {
-        /* D248 (PC-port pointer-width fix): osScAddClient() stashes a
+        /* D2xx (PC-port pointer-width fix): osScAddClient() stashes a
          * per-client "every-other-frame" flag in the *next* array slot
          * (`c[1].next = next`, see osScAddClient above) -- gfxClient gets
          * NULL (send every retrace, 60Hz) and g_AudioClient gets a nonzero

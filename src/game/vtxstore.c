@@ -4,11 +4,19 @@
 #include "vtxstore.h"
 #include "propobj.h"
 #include "model.h"
+#ifdef PORT
+#include <stdio.h>
+#include <stdlib.h>
+#endif
 
 // unsure if these structs are defined as something else, elsewhere
 struct unk_09B7A0_struct_parent {
     Vertex* unk00;
+#ifdef PORT
+    void *unk04; /* D457: owner tag (model->obj), was s32 */
+#else
     s32 unk04;
+#endif
     s32 unk08;
     s16 unk0C;
     s16 unk0E;
@@ -101,7 +109,14 @@ void sub_GAME_7F09B820(void)
         }
     }
 
+#ifdef PORT
+    /* D462: struct unk_09B7A0_struct_parent is 24 bytes on x86-64 (Vertex* unk00 widened) but the
+     * N64 stride 0x14 was used to size both tables, which are indexed at the C stride below
+     * (heap overrun of ~4 bytes per entry, up to 500 entries). ABI/layout fix, section A1. */
+    tmp = sizeof(struct unk_09B7A0_struct_parent);
+#else
     tmp = 0x14;
+#endif
     dword_CODE_bss_8007A0E8 = mempAllocBytesInBank(dword_CODE_bss_8007A0D4 * tmp, MEMPOOL_STAGE);
     dword_CODE_bss_8007A0E0 = mempAllocBytesInBank(dword_CODE_bss_8007A0D0 * 0x10, MEMPOOL_STAGE);
     dword_CODE_bss_8007A0EC = mempAllocBytesInBank(dword_CODE_bss_8007A0DC * tmp, MEMPOOL_STAGE);
@@ -144,16 +159,28 @@ void sub_GAME_7F09B820(void)
 void sub_GAME_7F09BAC4(s32 find, s32 replacement) {
     PropRecord* var_s1;
 #ifdef PORT
-    /* D255: the decomp reads this record's Model* through
-     * `((Model*)((ChrRecord*)prop->chr)->chrflags)`, a union pun onto
-     * ChrRecord.chrflags, which is typed CHRFLAG (a 4-byte enum). On 32-bit
-     * N64 that is bit-exact, since the enum and a pointer are both 4 bytes.
-     * On a 64-bit host the enum read is still 4 bytes wide, so the cast takes
-     * the pointer's low 32 bits and zero-extends them, discarding the high
-     * half: a wild pointer, or exactly NULL when the low half happens to be
-     * zero. Read it through ObjectRecord.model instead, the same union memory
-     * with the correct 64-bit type. Identical bytes and identical result on
-     * N64; the D3x pointer-width ABI class. From upstream 1ba83ba4. */
+    /* D255 (M-140): the original decomp read this record's Model* through
+     * `((Model*)((ChrRecord*)prop->chr)->chrflags)` -- a union pun onto
+     * ChrRecord.chrflags, which is typed `CHRFLAG` (a 4-byte enum). On
+     * 32-bit N64 that's bit-exact: both the enum and a pointer are 4
+     * bytes, so casting the enum's VALUE to Model* reproduces the real
+     * bytes stored there. On 64-bit PC, Model* is 8 bytes but the enum
+     * read is still only 4 -- the cast reads just the pointer's low 32
+     * bits as an int and zero-extends it back out to a 64-bit address,
+     * discarding the real high bits entirely. The result is either a wild
+     * pointer or (as observed live on a Steam Deck, 2026-09-15: FAULT ADDR
+     * 0x10, PC in this function's `var_v1->RootNode` dereference) exactly
+     * NULL, whenever the true pointer's low 32 bits happen to be zero.
+     * Root-caused by comparing this truncated read against
+     * `var_s1->obj->model` (ObjectRecord.model, correctly typed as
+     * `Model*`) on the same live capture: the ObjectRecord-typed read was
+     * always a valid, non-NULL pointer -- confirming the record's model
+     * was never actually missing, only misread. Fix: read the pointer
+     * through its real 64-bit-wide field (`ObjectRecord.model`, the same
+     * union memory, just correctly typed) instead of through the
+     * mistyped `ChrRecord.chrflags` alias. Semantics-preserving on N64
+     * (identical bytes, identical result) and the D3x pointer-width ABI
+     * class documented in AGENTS.md / docs/dev/findings.md. */
     ObjectRecord* var_v0;
 #else
     ChrRecord* var_v0;
@@ -290,7 +317,7 @@ void sub_GAME_7F09BBBC(void)
 * Description: Allocation for batches within the storage space
 */
 #ifdef PORT
-Vertex *vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
+void *vtxstore_allocate(s32 arg0, s32 type, void *arg2, s32 arg3)
 #else
 s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3) 
 #endif
@@ -317,7 +344,11 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
             var_a2 = ((s16 *)&dword_CODE_bss_8007A0DC)[1];
             break;
         default:
+#ifdef PORT
+            return NULL;
+#else
             return 0;
+#endif
     }
 
     var_v1_2 = 0;
@@ -338,7 +369,11 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
     if (var_a2 < var_v0) {
         sub_GAME_7F09B7A8();
         sub_GAME_7F09B7E4();
+#ifdef PORT
+        return NULL;
+#else
         return 0;
+#endif
     }
     // FAKE
     if (var_v0) {}
@@ -372,12 +407,14 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
             *var_t3 -= temp_t2;
         }
 #ifdef PORT
-        return var_t0[var_a1].unk00;
+        return (void *)var_t0[var_a1].unk00;
+    }
+    return NULL;
 #else
         return (s32)var_t0[var_a1].unk00;
-#endif
     }
     return 0;
+#endif
 }
 
 

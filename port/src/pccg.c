@@ -18,7 +18,6 @@
  * pcmodelsPatchTable() -- a one-shot no-op after the first.
  */
 
-#include "n64mem.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -129,8 +128,10 @@ int pccgLoadSidecars(uintptr_t base)
     if (!f)
         return 0;
     s_base = base;
-    /* s_base is a cart address, not a host pointer. */
-    ok = fsRead(f, N64_TO_HOST(s_base), (int32_t)s_total) == (int32_t)s_total;
+    /* The region was reserved from the size seen at sizing time; refuse a
+     * file whose size has since changed. */
+    ok = (uint32_t)fsSize(f) == s_total &&
+         fsRead(f, (void *)s_base, (int32_t)s_total) == (int32_t)s_total;
     fsClose(f);
     if (!ok) {
         sysLogPrintf(LOG_ERROR, "pccg: short read of %s", s_binPath);
@@ -203,6 +204,10 @@ void pccgPatchTable(void)
     hit = 0;
     for (i = 0; i < s_rowCount; i++) {
         const struct pccgRow *r = &s_rows[i];
+        if (!strncmp(r->name, "xbla-", 5)) { /* not a bg/stan file: pccgFindBlob() */
+            hit++;
+            continue;
+        }
         for (t = 1; t < file_entry_max; t++) {
             if (file_resource_table[t].filename &&
                 strcmp(file_resource_table[t].filename, r->name) == 0) {
@@ -231,4 +236,22 @@ uint32_t pccgTotalSize(void)
 uintptr_t pccgSidecarBase(void)
 {
     return s_loaded ? (uintptr_t)s_base : 0;
+}
+
+/* A named raw blob in the sidecar image (rows that are not bg/stan files,
+ * e.g. "xbla-backdrop-33"), or NULL. */
+const void *pccgFindBlob(const char *name, uint32_t *size)
+{
+    int i;
+
+    if (!s_loaded)
+        return NULL;
+    for (i = 0; i < s_rowCount; i++) {
+        if (!strcmp(s_rows[i].name, name)) {
+            if (size)
+                *size = s_rows[i].size;
+            return (const void *)(s_base + s_rows[i].offset);
+        }
+    }
+    return NULL;
 }

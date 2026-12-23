@@ -22,6 +22,17 @@ extern "C" {
  * Returns 0 on success, non-zero on failure.
  */
 int romdataInit(void);
+/* D1222: after romdataInit() fails, a sentence for the player saying why
+ * (empty if there is none). */
+const char *romdataUserError(void);
+/*
+ * Mod-loader M3: resolve the base ROM file on disk (the one romdataInit()
+ * will load) without loading it, for the mod compat-stamp check that runs
+ * before romdataInit. Same candidate list + locations as romdataInit().
+ * Fills out with the loc+candidate form ("$S/ge007.<r>.z64"); pass it
+ * through sysResolvePath() before opening. 1 if found, 0 otherwise.
+ */
+int romdataResolveBasePath(char *out, size_t n);
 void romdataDestroy(void);
 
 /* Pointer to the loaded ROM image (start of the .z64). When the image is
@@ -29,14 +40,6 @@ void romdataDestroy(void);
 const u8 *romdataGetRom(void);
 /* Size of the loaded ROM in bytes. */
 u32       romdataGetRomSize(void);
-
-/*
- * Newline-separated list of every path the last romdataInit() actually
- * opened. Valid after the call, success or failure. This is the answer to
- * "where do I put the ROM", because the "$S/" and "$E/" roots expand
- * differently per platform (the app's Documents folder on iOS).
- */
-const char *romdataGetSearchPaths(void);
 
 /*
  * True if [addr, addr+size) is a valid cart address (0x10000000+) inside the

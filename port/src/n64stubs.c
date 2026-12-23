@@ -19,11 +19,11 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
-#include "n64mem.h"
 
 #include <PR/ultratypes.h>
 #include <PR/os.h>
 #include <tlb_manage.h>
+#include "portaddr.h"
 
 /* --- Segment start/end getters (normally linker-script symbols) --------- */
 /* On the PC the ROM is loaded by romdata.c; these are unused. Return 0.   */
@@ -100,19 +100,30 @@ u8 (*tlbmanageGetTlbAllocatedBlock(void))[TLB_BLOCK_SIZE]
      * fits — MEMPOOL_STAGE OOMs (zbufAllocate spins in mempAllocBytesInBank).
      * There is ~5 MB of live, mapped, otherwise-unused DRAM between the N64
      * ceiling and the top of the 8 MB region (only animations_frame_buffer
-     * lives up there, at 0x707FFD30). Reclaim all of it for the mempool
+     * lives up there, at 0x707FFD30). Reclaim ~4 MB of it for the mempool
      * area; the extra goes to MEMPOOL_STAGE (boss.c:218 gives STAGE
-     * everything that isn't the fixed PERMANENT bank).
+     * everything that isn't the fixed PERMANENT bank). Stays well clear of
+     * animations_frame_buffer.
      *
-     * D197: 0x70700000 was still not enough for BUNKER1. Its prop setup
-     * filled STAGE exactly (pos == end, 0x658000 used) and mempAllocBytesInBank
-     * hit the decomp's deliberate `while (1);` OOM path (memp.c:229) while
-     * instantiating a monitor model, so -level_09 spun forever having rendered
-     * nothing. Raised to leave only animations_frame_buffer above; DRAM is
-     * committed through 0x70800000 (dram.c DRAM_SIZE), so this is all live
-     * memory. Growing past the 8 MB region would mean widening DRAM_SIZE and
-     * its K0 alias, which is the next lever if a level still does not fit. */
-    return (u8 (*)[TLB_BLOCK_SIZE])N64_TO_HOST(0x707F0000u);
+     * D610 (macos branch): #95 (danturn) puts the ceiling at 0x707F0000 -
+     * ~960 KiB further up, i.e. it reclaims the gap just below
+     * animations_frame_buffer (0x707FFD30). That is a SILENT BEHAVIOUR CHANGE
+     * on the base-0 platforms (MEMPOOL_STAGE gets ~960 KiB more, so the
+     * per-level -m* budget that OOMs at the N64-fidelity ceiling stops OOMing
+     * at a different point, and any level that did OOM would OOM elsewhere).
+     * Keep the shipped base-0 value EXACTLY as it is today, and take #95's
+     * value only where the window is actually shifted (arm64 macOS, where the
+     * 21/21-level arm64 gate was measured). Re-applying #95 must not replace
+     * this with an unconditional portN64ToHost(0x707F0000).
+     */
+    /* GE_BIGDRAM (XBLA room sets): the heap runs up to the moved vtx pool. */
+    if (portBigDram())
+        return (u8 (*)[TLB_BLOCK_SIZE])(PORT_DRAM_V1_BASE + PORT_DRAM_BIG_TOP);
+#if PORT_ADDR_BASE != 0
+    return (u8 (*)[TLB_BLOCK_SIZE])(PORT_DRAM_V1_BASE + 0x7FF000UL);
+#else
+    return (u8 (*)[TLB_BLOCK_SIZE])(PORT_DRAM_V1_BASE + 0x700000UL);
+#endif
 }
 
 /* --- K&R libc helpers (IDO provided these; MinGW's libc does not) -------- */

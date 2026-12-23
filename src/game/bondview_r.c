@@ -1,8 +1,8 @@
 #include <ultra64.h>
-#ifdef PORT
-#include "n64mem.h"   /* PORT_PTRADD */
+#if defined(PORT)
+#include "portaddr.h"
 #else
-#define PORT_PTRADD(type, base, off) ((type)((s32)(base) + (off)))
+#define PORT_N64PTR(T, x) ((T *)(x))
 #endif
 #ifdef PORT
 #include <stdio.h>
@@ -23,6 +23,11 @@
 #include "game/player.h"
 #include "game/ramromreplay.h"
 #include "game/stan.h"
+
+#ifdef GE_ONLINE
+#include <net/coop.h>    /* D1063 (D1054 piece 5): spawn-pad guarantee */
+#include "system.h"      /* D1073: spawn-pick log line */
+#endif
 
 
 /**
@@ -194,7 +199,11 @@ void bondviewLoadSetupIntroSection(void)
                         startpadcount++;
                     }
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroSpawn));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroSpawn));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSpawn));
+#endif
                 }
                 break;
 
@@ -231,7 +240,11 @@ void bondviewLoadSetupIntroSection(void)
                         }
                     }
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroItem));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroItem));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroItem));
+#endif
                 }
                 break;
 
@@ -242,7 +255,11 @@ void bondviewLoadSetupIntroSection(void)
                         give_cur_player_ammo(((struct SetupIntroAmmo*)intro_record)->ammo_type, ((struct SetupIntroAmmo*)intro_record)->ammo_amount);
                     }
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroAmmo));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroAmmo));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAmmo));
+#endif
                 }
                 break;
 
@@ -261,7 +278,11 @@ void bondviewLoadSetupIntroSection(void)
                     intro_swirl->unk14.fval = intro_swirl->unk14.ival / M_U16_MAX_VALUE_F;
                     intro_swirl->unk18.fval = intro_swirl->unk18.ival / M_U16_MAX_VALUE_F;
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroSwirl));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroSwirl));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSwirl));
+#endif
                 }
                 break;
 
@@ -269,7 +290,11 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     g_IntroAnimationIndex = ((struct SetupIntroAnim*)intro_record)->intro_anim;
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroAnim));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroAnim));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAnim));
+#endif
                 }
                 break;
 
@@ -277,7 +302,11 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     g_CurrentPlayer->bondtype = ((struct SetupIntroCuff*)intro_record)->bondtype;
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroCuff));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroCuff));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCuff));
+#endif
                 }
                 break;
 
@@ -301,7 +330,7 @@ void bondviewLoadSetupIntroSection(void)
                         ((struct SetupIntroCamera*)intro_record)->unk14.fval = ((struct SetupIntroCamera*)intro_record)->unk14.ival / M_U16_MAX_VALUE_F;
 
 #ifdef PORT
-                        ((struct SetupIntroCamera*)intro_record)->lang1c.lang_ptr = (u32)(uintptr_t)langGet(((struct SetupIntroCamera*)intro_record)->lang1c.lang_index[1]);
+                        ((struct SetupIntroCamera*)intro_record)->lang1c.lang_ptr = portHostToN64(langGet(((struct SetupIntroCamera*)intro_record)->lang1c.lang_index[1])); /* D964: image-aware (D582 empty string on macOS) */
 #else
                         ((struct SetupIntroCamera*)intro_record)->lang1c.lang_ptr = langGet(((struct SetupIntroCamera*)intro_record)->lang1c.lang_index[1]);
 #endif
@@ -309,14 +338,18 @@ void bondviewLoadSetupIntroSection(void)
                         if (((struct SetupIntroCamera*)intro_record)->lang20.lang_index != 0)
                         {
 #ifdef PORT
-                            ((struct SetupIntroCamera*)intro_record)->lang20.lang_ptr = (u32)(uintptr_t)langGet((u16)((struct SetupIntroCamera*)intro_record)->lang20.lang_index);
+                            ((struct SetupIntroCamera*)intro_record)->lang20.lang_ptr = portHostToN64(langGet((u16)((struct SetupIntroCamera*)intro_record)->lang20.lang_index)); /* D964 */
 #else
                             ((struct SetupIntroCamera*)intro_record)->lang20.lang_ptr = langGet((u16)((struct SetupIntroCamera*)intro_record)->lang20.lang_index);
 #endif
                         }
                     }
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroCamera));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroCamera));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCamera));
+#endif
                 }
                 break;
 
@@ -338,7 +371,11 @@ void bondviewLoadSetupIntroSection(void)
 
                     if (watch_time_0);
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroWatch));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroWatch));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroWatch));
+#endif
                 }
                 break;
 
@@ -348,11 +385,7 @@ void bondviewLoadSetupIntroSection(void)
 
                     // hack: bad address math
 #ifdef PORT
-                    /* D197: unk04 is a byte offset into the setup file, so this
-                     * is g_ptrStageSetupFile advanced by it. Truncating the
-                     * real pointer to add loses the top half. */
-                    credits = PORT_PTRADD(CreditsEntry *, g_ptrStageSetupFile,
-                                          (u32)(uintptr_t)intro_credits->unk04);
+                    credits = (CreditsEntry*)((uintptr_t)g_ptrStageSetupFile + (s32)intro_credits->unk04);
 #else
                     credits = (CreditsEntry*)((s32)g_ptrStageSetupFile + (s32)intro_credits->unk04);
 #endif
@@ -364,7 +397,11 @@ void bondviewLoadSetupIntroSection(void)
                         credits++;
                     }
 
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroCredits));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroCredits));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCredits));
+#endif
                 }
                 break;
 
@@ -373,7 +410,11 @@ void bondviewLoadSetupIntroSection(void)
                     #ifdef DEBUG
                         ossyncprintf("unknown bondstart type %d!\n",intro_record->type);
                     #endif
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroEmpty));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroEmpty));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroEmpty));
+#endif
                 }
                 break;
 
@@ -385,15 +426,27 @@ void bondviewLoadSetupIntroSection(void)
     {
         ptr_random06cam_entry = g_CurrentSetupIntroCamera;
         rand_camera_index = (s32)(randomGetNext() % (u32) g_SetupIntroCameraCount);
+#ifdef PORT
+        /* TEMP D306 (M-201): test-only override of the first intro camera,
+         * GE_INTROCAM=<n> (n < count). The PRNG draw above still happens, so
+         * the rest of the random sequence is unchanged. Inert unset. */
+        {
+            extern char *getenv(const char *name);
+            extern int atoi(const char *s);
+            const char *ic = getenv("GE_INTROCAM");
+            if (ic) {
+                osSyncPrintf("D306: intro camera index %d of %d\n", (int)rand_camera_index,
+                             (int)g_SetupIntroCameraCount);
+                rand_camera_index = (s32)((u32)atoi(ic) % (u32)g_SetupIntroCameraCount);
+            }
+        }
+#endif
         while (rand_camera_index > 0)
         {
             rand_camera_index--;
 #ifdef PORT
-            /* D197: prev was stored as (u32)(uintptr_t)hostPointer, i.e. the
-             * N64 address. Widening it is not enough now that DRAM lives in
-             * the window; the base has to go back. */
-            ptr_random06cam_entry =
-                (struct SetupIntroCamera *)N64_TO_HOST_OR_NULL(ptr_random06cam_entry->prev);
+            /* D88/MACOS-ADDR-WINDOW: prev is a u32 holding the truncated host pointer; re-base. */
+            ptr_random06cam_entry = PORT_N64PTR(struct SetupIntroCamera, ptr_random06cam_entry->prev);
 #else
             ptr_random06cam_entry = ptr_random06cam_entry->prev;
 #endif
@@ -401,6 +454,24 @@ void bondviewLoadSetupIntroSection(void)
     }
 
     bondinvAddInvItem(ITEM_FIST);
+#ifdef PORT
+    /* TEMP D303 (M-201): test-only start weapon, GE_STARTWEAPON=<ITEM_IDS>,
+     * so headless repros can hold a specific gun. Inert unset. */
+    {
+        extern char *getenv(const char *name);
+        extern int atoi(const char *s);
+        const char *sw = getenv("GE_STARTWEAPON");
+        if (sw) {
+            bondinvAddInvItem(atoi(sw));
+            {
+                extern void add_ammo_to_weapon(ITEM_IDS weapon, s32 ammo);
+                add_ammo_to_weapon(atoi(sw), 400);
+            }
+            starting_weapon[GUNRIGHT] = atoi(sw);
+            set_starting_weapon = 1;
+        }
+    }
+#endif
 
     if (set_starting_weapon == 0)
     {
@@ -410,6 +481,17 @@ void bondviewLoadSetupIntroSection(void)
     g_CurrentPlayer->field_78 = FLOAT_INIT;
     g_CurrentPlayer->field_7C = -0.0001f;
     g_CurrentPlayer->field_80 = FLOAT_INIT;
+
+#ifdef GE_ONLINE
+    /* D1063 (D1054 piece 5): both players' spawn pads are decided
+     * server-side via the thepont fallback -- ensure the startpad table
+     * holds a second pad >= 100 units from the first player's, on the
+     * same collision tile, before the current player picks a pad. 
+     * Deterministic (stage data only), so both machines derive the same
+     * table; idempotent (the per-player loop calls this once per player;
+     * the second call finds the table already satisfied). */
+    coopSpawnEnsureDistinctPads();
+#endif
 
     if (startpadcount > 0)
     {
@@ -436,6 +518,10 @@ void bondviewLoadSetupIntroSection(void)
         start_pos.f[1] = g_CurrentPlayer->eyeheight + stan_height;
         g_CurrentPlayer->field_70 = stan_height;
         start_look_angle = M_TAU_F - atan2f(g_Startpad[rand_pad_index]->look.f[0], g_Startpad[rand_pad_index]->look.f[2]);
+#ifdef GE_ONLINE
+        /* D1073: log-only (co-op spawn verification) */
+        sysLogPrintf(LOG_NOTE, "COOP: p%d start pad %d/%d pos=(%.0f,%.0f,%.0f) stanH=%.1f", (int)get_cur_playernum(), (int)rand_pad_index, (int)startpadcount, (double)start_pos.f[0], (double)start_pos.f[1], (double)start_pos.f[2], (double)stan_height);
+#endif
     }
     else
     {

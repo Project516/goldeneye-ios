@@ -745,11 +745,17 @@ typedef union
             /* PC port (D43/D45): stored as a raw vma (0x05xxxxxx) instead of a real
              * pointer so sizeof(Vertex) stays 16 bytes — the gSPVertex stride is
              * hardcoded to 16B and propobj.c copies vertices with sizeof(Vertex).
-             * modelPromoteNodeOffsetsToPointers rebases it via PROMOTE32; chr.c casts
-             * back to ModelNode* at the use site. N64 layout unchanged (4B either way). */
+             * modelPromoteNodeOffsetsToPointers rebases it via PROMOTE32, which is
+             * `var = (u32)((u32)var + diff)` — note that unlike PROMOTE it keeps the
+             * field a 32-bit N64 ADDRESS, it does NOT produce a host pointer.
+             * MACOS-BLOODSTAIN: consumers must therefore re-base it (PORT_N64PTR), never cast it
+             * straight to a pointer — a bare cast leaves 0x7070_xxxx and faults on
+             * arm64, where the window is based at PORT_ADDR_BASE.
+             * N64 layout unchanged (4B either way). */
             u32 LinkedTo;
 
-            /* Collision vertices only: points to related model node (raw vma). */
+            /* Collision vertices only: related model node, as a raw vma — same union
+             * storage as LinkedTo above, so the same PORT_N64PTR rule applies. */
             u32 CollisionRelatedNode; /* 0x8 */
 #else
             struct Vertex *LinkedTo;
@@ -1589,8 +1595,14 @@ typedef union
              * Offset 0x32.
             */
             s16               frameb;
+#ifdef PORT
+            /* D457: animation-frame bitstream pointers (loadAnimationFrame result), were s32. */
+            u8               *unk34;
+            u8               *unk38;
+#else
             s32               unk34;
             s32               unk38;
+#endif
             f32               endframe;
 
             f32               speed; /*0x40*/
@@ -1616,8 +1628,13 @@ typedef union
             */
             s16               frame2b;
 
+#ifdef PORT
+            u8               *unk64;
+            u8               *unk68;
+#else
             s32               unk64;
             s32               unk68;
+#endif
             f32               unk6c;
             // 0x70
             f32               speed2;
@@ -2188,7 +2205,12 @@ typedef union
         // recalculated, the array replaced with a new one and index set to 0.
         /* player offset 0x58 */
         u8             curindex;
-        u8             unk59; // guess: room
+        // SPEED tier for this GOPOS: 0 = walk, 1 = run, 2 = sprint. Set from
+        // the SPEED enum in plot_course_for_actor(); read back by
+        // chrlvApplySpeed() and (via a raw-byte union alias on N64 -- see
+        // D209) by the locomotion-animation selector get_sound_at_range().
+        // NB: the old "guess: room" comment here was wrong.
+        u8             unk59;
 
         // g_ClockTimer related
         u16            unk5a;
@@ -3184,10 +3206,11 @@ typedef union
          * compiler (GCC) resolves by inlining ObjectRecord's members. ObjectRecord
          * already has a `pad` member (s16 @0x08, the pad index set by
          * New_CCTVRecord), so this `pad` (s32 @0x80) is a duplicate name that GCC
-         * rejects as a hard error (IDO tolerates it). The game code's `->pad`
-         * (e.g. setupCctv) refers to the INHERITED pad index @0x08, never to this
-         * member, so renaming it keeps the layout byte-identical. See
-         * docs/dev/findings.md. */
+         * rejects as a hard error (IDO tolerates it). Renaming keeps the layout
+         * byte-identical, BUT on N64 this member shadows the inherited one:
+         * setupCctv's `arg1->pad` is THIS look-at pad (@0x80), not the mount
+         * pad (@0x08). Code that means the look-at pad must read `lookpad` on
+         * PC (D307, M-201: cameras faced backwards). See docs/dev/findings.md. */
         s32      lookpad; // lookpad
 #else
         s32      pad; // lookpad

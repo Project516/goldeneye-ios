@@ -1,4 +1,12 @@
+#ifdef PORT
+#include "porttick.h" /* D486 */
+#endif
 #include <ultra64.h>
+#if defined(PORT)
+#include "portaddr.h"
+#else
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #include <PR/os.h>
 #include <PR/gbi.h>
 #include <gbi_extension.h>
@@ -345,6 +353,21 @@ explosionCreate(PropRecord *arg0, struct coord3d *target_pos, StandTile *target_
             sp3C = ((RANDOMFRAC() * 0.5f) + 1.0f) * sp44->explosion_size;
             sp38 = RANDOMFRAC() * M_TAU_F;
 
+#ifdef PORT
+            /* D1201: Game.QoLExplosionLimit also starts a reused slot clean.
+             * Parts are freed only when the explosion is drawn
+             * (explosionRenderPropExplosion), so one that was off screen for
+             * part of its life leaves up to 39 live parts that the slot's
+             * next explosion inherits (D486 (b); the N64 does the same). */
+            {
+                extern s32 portQoLExplosionLimit;
+                if (portQoLExplosionLimit) {
+                    for (var_v0 = 1; var_v0 < EXPLOSION_PARTS_LEN; var_v0++) {
+                        sp40->parts[var_v0].frame = 0;
+                    }
+                }
+            }
+#endif
             sp40->parts[0].size = cosf(sp38) * sp3C;
             sp40->parts[0].rot = sinf(sp38) * sp3C;
             sp40->parts[0].frame = 1;
@@ -434,6 +457,22 @@ void explosionScreenShake(coord3d* source_pos, coord3d* source_mag, coord3d* res
         }
     }
 
+#ifdef PORT
+    /* D486 (RULE-2): the shake counters decayed once per frame; decay at the N64's 2-ticks-per-frame pace */
+    if (g_NumSmokeEntries > 0)
+    {
+        if (portN64FrameStep())
+        {
+            g_NumSmokeEntries--;
+        }
+        explosion_mag++;
+    }
+
+    if (portN64FrameStep())
+    {
+        g_NumExplosionEntries--;
+    }
+#else
     if (g_NumSmokeEntries > 0)
     {
         g_NumSmokeEntries--;
@@ -441,6 +480,7 @@ void explosionScreenShake(coord3d* source_pos, coord3d* source_mag, coord3d* res
     }
 
     g_NumExplosionEntries--;
+#endif
     if (g_NumExplosionEntries & 2)
     {
         result->y = explosion_mag;
@@ -631,6 +671,11 @@ void explosionInflictDamage(PropRecord *arg0, f32 horiz_range, f32 vert_range)
                                 zdist *= 1.0f / temp_f2_3;
                             }
 
+#ifdef GE_ONLINE
+                            /* D1082 RULE-2 (standing grant): co-op friendly fire off by default. */
+                            if (netCoopFriendlyFireBlocked((s32) temp_s2->player, getPlayerPointerIndex(temp_s0), minfrac))
+                                continue;
+#endif
                             sp90 = get_cur_playernum();
                             set_cur_player(getPlayerPointerIndex(temp_s0));
 
@@ -721,6 +766,13 @@ s32 explosionTick(PropRecord* arg0)
         }
 
         sp9C = (s32) (((f32)explosiontype->propagationrate * (f32)exp->age) / (f32)explosiontype->duration) + 1;
+#ifdef PORT
+        /* D486 (RULE-2): parts spawned once per frame; spawn at the N64's 2-ticks-per-frame pace */
+        if (!portN64FrameStep())
+        {
+            sp9C = 0;
+        }
+#endif
         for (var_s4 = 0; var_s4 < sp9C; var_s4++)
         {
             for (j=0; j<EXPLOSION_PARTS_LEN; j++)
@@ -993,7 +1045,18 @@ Gfx *explosionRenderPart(struct ExplosionPart *arg0, Gfx *gdl, struct coord3d *c
     vertices[1] = spA0;
     vertices[2] = spA0;
     vertices[3] = spA0;
-    vertices[4] = spA0;
+    /* D252 (2026-09-18): dropped a stray vertices[4] = spA0 write here -- this
+     * function only allocates 4 Vtx slots (dynAllocateVertices(4) above) and
+     * only ever uses 4 (gSPVertex(..., 4, 0) / gSP2Triangles(0,1,2,...,2,3,0)
+     * below), so vertices[4] was never part of this quad's own draw -- it was
+     * a genuine one-Vtx-sized out-of-bounds write into whatever the next
+     * dynAllocate* call in the same frame claims from the shared bump-
+     * allocated pool (dyn.c's g_GfxMemPos), corrupting unrelated particle/
+     * matrix/light data. Removing it changes zero bytes of what this
+     * function itself draws. Prime suspect for D252's rainbow-particle
+     * corruption; see docs/dev/findings.md D252 for the full mechanism and
+     * why this required the project owner's explicit go-ahead to touch
+     * (decomp-verified original code, not an ABI/pointer-width artifact). */
 
     sp8C.f[0] = sp9C->m[0][0] * sp54;
     sp8C.f[1] = sp9C->m[0][1] * sp54;
@@ -1219,7 +1282,11 @@ void explosionCreateSmoke(coord3d *pos, StandTile *stan, s16 smoke_type, u8 *roo
     smoke = NULL;
     player_count = getPlayerCount();
 
+#ifdef PORT
+    for (i = 0; i < SMOKE_BUFFER_LEN; i++)   /* D1201: 20 unless Game.QoLExplosionLimit */
+#else
     for (i = 0; i < 20; i++)
+#endif
     {
         if (g_SmokeBuffer[i].prop == NULL)
         {
@@ -1724,9 +1791,6 @@ Gfx *explosionRenderFlyingParticles(Gfx *gdl)
     {
         // HACK: regalloc has instructions backwards.
 #ifdef PORT
-        /* D197: the (u32) is a byte-matching aid. g_FlyingParticlesBuffer is
-         * already a struct FlyingParticles *, so on PC the cast just discards
-         * the top half of a real pointer. */
         particles = g_FlyingParticlesBuffer + i;
 #else
         particles = (struct FlyingParticles *)(u32)g_FlyingParticlesBuffer + i;

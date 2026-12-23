@@ -17,22 +17,18 @@ extern "C" {
 
 /* Monotonic microseconds since an arbitrary origin. */
 uint64_t sysGetMicroseconds(void);
+void sysLogClockCorrelation(void);   /* D1188: game log <-> ETW trace */
 
 /*
  * Base address the executable was loaded at (for turning runtime addresses
  * into file offsets for addr2line; ASLR moves the image on Windows).
  */
 uintptr_t sysImageBase(void);
-
-/* How many display lists the software RSP has actually run. The VI retrace
- * tick is timer-driven and keeps counting whether or not the game submits
- * anything, so this is the only honest "did it render" signal for a headless
- * or scripted run. Defined in libultra.c. */
-int portFramesRendered(void);
 /* Wall-clock seconds since the epoch (for timestamps). */
 int64_t  sysGetTime(void);
 /* Sleep for the given number of microseconds. */
 void     sysSleep(uint32_t micros);
+void     sysTimerReassert(void);   /* D974: re-claim timer resolution / power state (Windows; no-op elsewhere) */
 
 /* --- Logging ------------------------------------------------------------ */
 
@@ -46,6 +42,18 @@ void sysLogPrintf(enum LogLevel level, const char *fmt, ...)
 void sysFatalError(const char *fmt, ...)
     __attribute__((format(printf, 1, 2))) __attribute__((noreturn));
 
+/*
+ * D576: open $S/ge007.log (next to the ini) as a duplicate sink for every
+ * sysLogPrintf/sysFatalError line -- on a normal (double-click) launch
+ * stderr is lost. Rolls a previous run's ge007.log to ge007.prev.log, caps
+ * the file at 8 MiB, and closes it via atexit. Idempotent; if the file
+ * cannot be opened, logging continues on stderr only.
+ */
+void sysLogOpenFile(void);
+/* D1239: append `text` to `path` on the background log writer (synchronous
+ * before it starts or if its queue is full); for small writes from hot threads. */
+void sysAppendFileAsync(const char *path, const char *text);
+
 /* --- Paths -------------------------------------------------------------- */
 
 /*
@@ -54,15 +62,6 @@ void sysFatalError(const char *fmt, ...)
  */
 const char *sysResolvePath(const char *path);
 
-/*
- * Put a message in front of the user. Only does anything on iOS, where a
- * sideloaded app has no console and no reachable log until something has
- * already written to Documents. Implemented in video.c, which is the only
- * port file that already includes SDL. Needs a window to present against,
- * so call it after videoInit() where that is possible.
- */
-void sysShowMessage(const char *title, const char *text);
-
 /* Return the directory containing the executable. */
 const char *sysGetExeDir(void);
 
@@ -70,6 +69,12 @@ const char *sysGetExeDir(void);
 
 /* Store the host argv (call once from main). */
 void sysSetArgs(int argc, char **argv);
+/* Raw command line: argc, and argv[i] (NULL out of range). Used by the region
+ * re-exec guard to relaunch the sibling-region exe with the same args. */
+int          sysArgCount(void);
+const char  *sysArgAt(int i);
+/* D443: relaunch this executable (same argv/cwd); atexit-time only. 0 = ok. */
+int  sysRelaunchSelf(void);
 /* Nonzero if the given argument (e.g. "--debug-gl") was passed. */
 int  sysArgCheck(const char *arg);
 /* Value following the given argument on the command line, or NULL. */
@@ -83,6 +88,10 @@ const char *sysGetTokenString(void);
 
 /* Briefly yield/relax the CPU (busy-wait hint). Used by fast3d's frame sync. */
 void sysCpuRelax(void);
+
+/* D959: raise the calling thread above other programs (level 2 = present /
+ * pacing threads, 1 = game threads); threadprio.c. */
+void sysThreadRaisePriority(const char *role, int level);
 
 /* --- Lifecycle ---------------------------------------------------------- */
 

@@ -2,6 +2,7 @@
 #include <math.h>
 #ifdef PORT
 #include <stdlib.h>
+#include <string.h>   /* D416 GE_STARTMP harness: strchr */
 #endif
 #include <os_extension.h>
 #include <PR/libaudio.h>
@@ -63,6 +64,11 @@
 #include "unk_092E50.h"
 #include "frametiming.h"
 #include "chr.h"
+
+#ifdef GE_ONLINE
+#include <net/coop.h>     /* D1062 (D1054 piece 4): team item set reset */
+#include <net/coopai.h>   /* D1061 (D1054 piece 3): AI target sidecar reset */
+#endif
 
 // bss
 //CODE.bss:8008C260
@@ -205,25 +211,15 @@ s32 g_DebugPortalsInputBuffer2 = 0;
 s32 g_DebugPortalsInputBuffer3 = 0;
 s32 g_DebugPortalsInputBuffer4 = 0;
 
-/* These name the four buffers above. Spelled three different ways because no
- * single one works everywhere: `#pragma weak X = Y` plus an extern is
- * ambiguous under Clang, and Mach-O has no symbol aliases at all, so on Apple
- * the name is simply a macro for the thing it aliased. */
-#if defined(__APPLE__)
-#define g_DebugPortalsInputBufferSource1 g_DebugPortalsInputBuffer1
-#define g_DebugPortalsInputBufferSource2 g_DebugPortalsInputBuffer2
-#define g_DebugPortalsInputBufferSource3 g_DebugPortalsInputBuffer3
-#define g_DebugPortalsInputBufferSource4 g_DebugPortalsInputBuffer4
-#else
-extern s32 g_DebugPortalsInputBufferSource1
-    __attribute__((weak, alias("g_DebugPortalsInputBuffer1")));
-extern s32 g_DebugPortalsInputBufferSource2
-    __attribute__((weak, alias("g_DebugPortalsInputBuffer2")));
-extern s32 g_DebugPortalsInputBufferSource3
-    __attribute__((weak, alias("g_DebugPortalsInputBuffer3")));
-extern s32 g_DebugPortalsInputBufferSource4
-    __attribute__((weak, alias("g_DebugPortalsInputBuffer4")));
-#endif
+extern s32 g_DebugPortalsInputBufferSource1;
+extern s32 g_DebugPortalsInputBufferSource2;
+extern s32 g_DebugPortalsInputBufferSource3;
+extern s32 g_DebugPortalsInputBufferSource4;
+
+#pragma weak g_DebugPortalsInputBufferSource1 = g_DebugPortalsInputBuffer1
+#pragma weak g_DebugPortalsInputBufferSource2 = g_DebugPortalsInputBuffer2
+#pragma weak g_DebugPortalsInputBufferSource3 = g_DebugPortalsInputBuffer3
+#pragma weak g_DebugPortalsInputBufferSource4 = g_DebugPortalsInputBuffer4
 
 /**
  * Something debug related in the MP manage method.
@@ -331,6 +327,15 @@ void lvlStageLoad(s32 stage)
 
     g_CurrentStageToLoad = stage;
 
+#ifdef PORT
+    {
+        /* D1041: apply a pending files-only mod swap before this stage reads
+         * any file. Inert (one flag test) unless F10 / GE_MODSWAP asked. */
+        extern void rommodSwapApply(void);
+        rommodSwapApply();
+    }
+#endif
+
     // this if block pushes where g_CurrentStageToLoad gets loaded to the
     // top of the method. Maybe a debug log about which level is loaded.
     if(0)
@@ -406,6 +411,56 @@ void lvlStageLoad(s32 stage)
          * Not compiled without PORT; no effect unless the env var is set. */
         {
             const char *sm = getenv("GE_STARTMENU");
+            /* D416 harness: GE_STARTMP="<players>[,<mpStageIdx>[,<scenario>]]" starts a local
+             * multiplayer match with the menu's own default options (what
+             * MP options -> START does), so split-screen can be tested with no
+             * one at the menu. Needs GE_MPVIRT=<n-1> for the controller count. */
+            const char *smp = getenv("GE_STARTMP");
+            if (smp && *smp) {
+                extern s32 MP_stage_selected;
+                /* D979: read through the port's stage registry (vanilla 12 +
+                 * the cut entries when Game.CutContent is on), not the
+                 * 12-entry vanilla array, so the cut stages (indices 12+)
+                 * are reachable and an out-of-range index is rejected
+                 * instead of being a wild read. */
+                extern struct mp_stage_setup *mpStagesTable(void);
+                extern s32 mpStagesCount(void);
+                extern void init_mp_options_for_scenario(s32 numplayers);
+                extern s32 selected_num_players;
+                extern s32 selected_folder_num;
+                s32 np = (s32)strtol(smp, NULL, 0);
+                const char *comma = strchr(smp, ',');
+                if (np < 2) np = 2;
+                if (np > 4) np = 4;
+                gamemode = GAMEMODE_MULTI;
+                /* D479: the file-select screen a real MP launch passes through
+                 * sets selected_folder_num = -1 (front.c), so the stage load's
+                 * fileLoadSettingsForFolder applies no Bond file's options.
+                 * Without this the harness applied a blank folder-1 record
+                 * (options 0: ammo counter, sight and auto-aim off). */
+                selected_folder_num = -1;
+                init_mp_options_for_scenario(np);
+                if (comma) MP_stage_selected = (s32)strtol(comma + 1, NULL, 0);
+                /* optional third field: scenario (MPSCENARIOS, e.g. 7 = 2v1) */
+                if (comma && strchr(comma + 1, ',')) {
+                    extern void reset_mp_options_for_scenario(MPSCENARIOS scenarioid);
+                    extern s32 scenario;
+                    reset_mp_options_for_scenario((MPSCENARIOS)strtol(strchr(comma + 1, ',') + 1, NULL, 0));
+                    osSyncPrintf("GE_STARTMP: scenario=%d\n", scenario);
+                }
+                if (MP_stage_selected < 0 || MP_stage_selected >= mpStagesCount()) {
+                    osSyncPrintf("GE_STARTMP: mpStage=%d out of range (0..%d); using 0 (Random)\n",
+                                 MP_stage_selected, mpStagesCount() - 1);
+                    MP_stage_selected = 0;
+                }
+                selected_stage = mpStagesTable()[MP_stage_selected].stage_id;
+                briefingpage = -1;
+                prev_keypresses = TRUE;
+                maybe_is_in_menu = TRUE;
+                menu_update = MENU_RUN_STAGE;
+                osSyncPrintf("GE_STARTMP: players=%d mpstage=%d stage_id=%d\n",
+                             np, MP_stage_selected, selected_stage);
+            } else
             if (sm && *sm) {
                 s32 want = (s32)strtol(sm, NULL, 0);
                 const char *pg = getenv("GE_STARTMENU_PAGE");
@@ -423,6 +478,40 @@ void lvlStageLoad(s32 stage)
                 menu_update = (MENU)want;
                 osSyncPrintf("GE_STARTMENU: menu=0x%x page=%d stage=%d diff=%d\n",
                              want, page, selected_stage, diff);
+            } else {
+                /* D216: Game.SkipIntro — boot straight to the file-select
+                 * menu, skipping the legal screen + Nintendo/Rare/GoldenEye
+                 * logo attract loop. Reuses the game's own post-intro route:
+                 * every intro stage already jumps to MENU_FILE_SELECT once
+                 * is_first_time_on_main_menu is FALSE (front.c). Port config
+                 * only; default 0 = unchanged.
+                 *
+                 * D3xx (found this session): the skipped legal screen's own
+                 * init (front.c init_menu00_legalscreen) is what calls
+                 * fileValidateSaves() -- the only place saves[] is ever
+                 * populated from EEPROM. Skipping straight to file-select
+                 * left saves[] all-zero, so fileGetSaveForFoldernum()
+                 * returned NULL for every folder except whichever one a
+                 * zeroed save_data happens to decode to, and file-select's
+                 * unguarded fileGetIsCheatUnlocked() (file2.c:397) crashed
+                 * dereferencing NULL for the other three. Call it here too
+                 * so saves[] matches what the legal screen would have
+                 * produced. */
+                extern s32 portSkipIntro;
+                /* D408: boot only. This block runs on EVERY title-stage load,
+                 * including the return from a mission; forcing file-select
+                 * there overwrote menu_update and skipped the post-mission
+                 * failure dossier. is_first_time_on_main_menu is TRUE only
+                 * until the first pass through here (cleared below). */
+                if (portSkipIntro && is_first_time_on_main_menu) {
+                    extern void fileValidateSaves(void);
+                    fileValidateSaves();
+                    is_first_time_on_main_menu = FALSE;
+                    prev_keypresses = TRUE;
+                    maybe_is_in_menu = TRUE;
+                    menu_update = MENU_FILE_SELECT;
+                    osSyncPrintf("Game.SkipIntro: booting to file-select\n");
+                }
             }
         }
 #endif
@@ -524,8 +613,19 @@ void lvlStageLoad(s32 stage)
     reinit_between_menus();
     init_sound_effects_registers();
     init_guards();
+#ifdef GE_ONLINE
+    { extern void netCoopStageSeedRng(s32 stage); netCoopStageSeedRng(stage); } /* D1079: co-op stage RNG sync (inert off a live co-op session) */
+#endif
     bodiesReset(stage);
     proplvreset2(stage);
+#ifdef PORT
+    {
+        /* D923 (XBLA pre-approval): the HD rooms' doorways closed to GoldenEye's
+         * doors, now that setup has made them. No-op off the route. */
+        extern void xblaLevelDoorsReady(void);
+        xblaLevelDoorsReady();
+    }
+#endif
     alloc_explosion_smoke_casing_scorch_impact_buffers();
     alloc_shattered_window_pieces();
     sub_GAME_7F007290();
@@ -553,6 +653,35 @@ void lvlStageLoad(s32 stage)
             sets_a_bunch_of_BONDdata_values_to_default();
             disableOnscreenCheatText();
         }
+
+#ifdef GE_ONLINE
+        /* D1060 (D1054 piece 2): retail builds each player's collision
+         * bounds lazily (bondviewUpdatePlayerCollisionBounds, on that
+         * player's own first movement tick), so a second player's
+         * rectangle is uninitialized until then -- a cross-player
+         * collision query reads the garbage rectangle (007 Plus R9/R10:
+         * the FP exception in stanPointProjectsOntoEdge). Every player
+         * now has a valid spawn position, so build all bounds up front.
+         *
+         * D1061 (D1054 piece 3): a fresh stage gets a fresh AI-target
+         * sidecar (the old stage's ChrRecord pointers are stale after a
+         * level swap).
+         *
+         * D1062 (D1054 piece 4): a fresh stage gets a fresh team-shared
+         * item set (a stage N share must not re-grant on stage N+1's
+         * life start). */
+        {
+            extern void bondviewUpdatePlayerCollisionBounds(void);
+            s32 s1;
+            coopAiStageReset();
+            coopItemsStageReset();
+            for (s1 = 0; s1 < getPlayerCount(); s1++)
+            {
+                set_cur_player(s1);
+                bondviewUpdatePlayerCollisionBounds();
+            }
+        }
+#endif
 
         set_cur_player(0);
     }
@@ -741,6 +870,10 @@ Gfx* lvlRender(Gfx* DL)
 
         for(i = 0; i < pcount; i++)
         {
+#ifdef GE_ONLINE
+            Gfx *hideSave = DL;   /* D1069: a hidden seat's view is simulated, never drawn */
+            extern int netplayHideSeatView(s32 playernum);
+#endif
             set_cur_player(get_nth_player_from_shuffled(i));
 
             viSetViewSize(g_CurrentPlayer->viewx, g_CurrentPlayer->viewy);
@@ -872,6 +1005,10 @@ Gfx* lvlRender(Gfx* DL)
             }
 
             DL = mp_watch_menu_display(DL);
+#ifdef GE_ONLINE
+            if (netplayHideSeatView(get_cur_playernum()))
+                DL = hideSave;   /* drop this seat's draw commands; its ticks above already ran */
+#endif
         }
     }
 
@@ -989,6 +1126,19 @@ void lvlSetMultipliersForDifficulty(void)
         g_SoloAmmoMultiplier = DEFAULT_007_SOLO_AMMO_MULTIPLIER;
         g_AiReactionSpeed = DEFAULT_007_AI_REACTION_SPEED;
     }
+#ifdef PORT
+    /* M4 Rule-2 (D992): a mod's global damage multiplier (x the difficulty-set
+     * g_AiDamageModifier / g_AutogunDamageScalar). Inert at 1.0; the Original
+     * N64 preset forces rommodDamageGlobal() to 1.0 (see port/src/rommod.c). */
+    {
+        extern f32 rommodDamageGlobal(void);
+        f32 dmod = rommodDamageGlobal();
+        if (dmod != 1.0f) {
+            g_AiDamageModifier    *= dmod;
+            g_AutogunDamageScalar *= dmod;
+        }
+    }
+#endif
 }
 
 
@@ -1004,6 +1154,9 @@ void lvlSetMultipliersForDifficulty(void)
 void lvlManageMpGame(void)
 {
     tlbmanageResetCurrentEntriesCount();
+#ifdef GE_ONLINE
+    { extern void netplayEndTick(void); netplayEndTick(); } /* D1070: client's server-ordered end */
+#endif
 
     if (g_ControlsLockedFlag != 0)
     {
@@ -1018,6 +1171,16 @@ void lvlManageMpGame(void)
         g_ClockTimer = speedgraphframes;
         D_80048380 += 1;
     }
+#ifdef PORT
+    /* D1192 harness (GE_SETTINGSCYCLE_SHOTS only): hold the world still, as
+     * the pause does, so the settings walk's screenshots differ only by the
+     * setting. Inert unless that env var is set. */
+    {
+        extern int optionsSettingsCycleFreeze(void);
+        if (optionsSettingsCycleFreeze())
+            g_ClockTimer = 0;
+    }
+#endif
 
 #ifdef VERSION_US
     g_GlobalTimerDelta = (f32) g_ClockTimer;
@@ -1030,6 +1193,12 @@ void lvlManageMpGame(void)
 #endif
 #endif
     g_GlobalTimer += g_ClockTimer;
+#ifdef PORT
+    {
+        extern void d318WatchdogTick(void);
+        d318WatchdogTick(); /* D318/D320 pin detector, log-only since D329 (findings D318) */
+    }
+#endif
     if ((g_CurrentStageToLoad != LEVELID_TITLE) && (D_80048394 == 0) && (g_ClockTimer > 0))
     {
         if (g_AppendCheatSinglePlayer != 0)

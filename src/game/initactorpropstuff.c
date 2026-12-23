@@ -6,6 +6,16 @@
 #include "math.h"
 #include "math_floor.h"
 
+/* MACOS-ADDR-WINDOW/M2: these tables store animation addresses as N64 values (s32/union
+ * offset) that are then cast to pointers. Re-base when the pointer is formed;
+ * identity at PORT_ADDR_BASE == 0. */
+#if defined(PORT)
+#include "portaddr.h"
+#define ANI_ADDR(x) ((void *)portN64ToHost((u32)(x)))
+#else
+#define ANI_ADDR(x) ((void *)(x))
+#endif
+
 
 /**
  * Gets the number of currently allocated heads and bodies
@@ -109,11 +119,7 @@ s32 initResolveAnimGroupTable(struct weapon_firing_animation_table *animconfig)
         do
         {
 #ifdef PORT
-            /* (s32)ptr_animation_table keeps only the low half of a real
-             * pointer now that the table is in the window. Add the offset to
-             * the pointer itself. */
-            config->anim.anim =
-                (struct ModelAnimation *)((u8 *)ptr_animation_table + (uintptr_t)(u32)animoffset);
+            config->anim.anim = (struct ModelAnimation *)(((0, animoffset)) + ((uintptr_t)ptr_animation_table));
 #else
             config->anim.anim = (struct ModelAnimation *)(((0, animoffset)) + ((s32)ptr_animation_table));
 #endif
@@ -195,13 +201,20 @@ s32 initResolveAnimTable(struct StruckAnim *entries)
             entry++;
             ptr_animation_table_addr = (struct StruckAnim *)(&ptr_animation_table);
 #ifdef PORT
-            /* The original reads ptr_animation_table through an s32*, which
-             * takes only the low half of a real pointer now that the table
-             * lives in the window. The base is already a pointer, so add the
-             * offset to it directly. */
+            /* D595 (2026-10-08, §A1 cross-tag): `ptr_animation_table` is a
+             * live host pointer. The original (s32) read truncated it to its
+             * low 32 bits: identity on x86_64 (PORT_ADDR_BASE == 0, the
+             * PERMANENT bank is s32-low at 0x70xxxxxx) but on arm64 macOS
+             * (PORT_ADDR_BASE = 16 TiB) it drops the high 32 bits, so every
+             * resolved `struck_anim` (hit / stagger / death reaction) landed
+             * in bogus low memory. The first time an AI played one --
+             * triggered_on_shot_hit -> modelSetAnimation2 -- modelSetAnimFrame
+             * dereferenced the garbage ModelAnimation and SIGSEGV'd. Reached
+             * only now that mouse fire works (D594). Read the base at full
+             * pointer width and add the small N64 ROM offset (u32); identical
+             * to the old value on every PORT_ADDR_BASE == 0 platform. */
             entry[-1].struck_anim =
-                (ModelAnimation *)((u8 *)ptr_animation_table + (uintptr_t)(u32)address);
-            (void)entries;
+                (ModelAnimation *)((uintptr_t)(*entries).struck_anim + (u32)address);
 #else
             entry[-1].struck_anim = (ModelAnimation *)((*((s32 *)entries)) + (0, address));
 #endif
@@ -214,12 +227,8 @@ s32 initResolveAnimTable(struct StruckAnim *entries)
 
 
 #ifdef PORT
-/* &ANIM_DATA_x is an address-only lvalue over the 4 GiB-aligned
- * g_pc_animdata_base, so truncating it gives the record's offset (D34). The
- * table base is a real pointer, though, so add the offset to it rather than
- * truncating both and casting the sum. */
 #define ANIM_PTR(anim) \
-    ((ModelAnimation *)((u8 *)ptr_animation_table + (uintptr_t)(u32)(uintptr_t)&(anim)))
+    ((ModelAnimation *)((s32)&anim + ((uintptr_t)ptr_animation_table)))
 #else
 #define ANIM_PTR(anim) \
     ((ModelAnimation *)((s32)&anim + ((s32)ptr_animation_table)))

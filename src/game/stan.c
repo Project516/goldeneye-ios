@@ -1,10 +1,13 @@
 #include <ultra64.h>
-#ifdef PORT
-#include "n64mem.h"
-#endif
 //#include <bondtypes.h>
 #include <deb.h>
 #include "stan.h"
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #include "bg.h"
 #include "chrai.h"
 #include "chr.h"
@@ -13,7 +16,12 @@
 #ifdef PORT
 #include <stdio.h>
 #include <stdint.h>
-/* PORT_PTRADD comes from n64mem.h. */
+/* D177: the decomp's `(coord3d *)((s32)ptr + byteOffset)` idiom is a no-op
+ * cast on the N64's 32-bit pointers but truncates a 64-bit stack address on
+ * PC (the high half is lost -> writes land on a garbage address -> AV).
+ * uintptr_t reproduces the arithmetic exactly at either pointer width;
+ * layout-only, no behaviour change. */
+#define PORT_PTRADD(type, base, off) ((type)((uintptr_t)(base) + (uintptr_t)(off)))
 #else
 #define PORT_PTRADD(type, base, off) ((type)((s32)(base) + (off)))
 #endif
@@ -32,11 +40,11 @@ struct StanPrefixRecord *stan_prefix;
 s32 dword_CODE_bss_8007B124;
 
 //CODE.bss:8007B128
-StandTile *firststaninroom[139];
+StandTile *firststaninroom[STAN_MAX_ROOMS];
 //CODE.bss:8007B354
 s32 dword_CODE_bss_8007B354;
 //CODE.bss:8007B358 //stan list array
-StanRoomBounds g_StanRoomBounds[139];
+StanRoomBounds g_StanRoomBounds[STAN_MAX_ROOMS];
 //CODE.bss:8007B9DC
 s32 dword_CODE_bss_8007B9DC; //region?
 //CODE.bss:8007B9E0
@@ -147,13 +155,13 @@ const char aStanlinelog[] = "-stanlinelog";
 // forward declarations
 
 s32 stanIsSpecialBit1Set(StandTile *arg0, struct StandTileLocusCallbackRecord* arg1);
-// D253: the three middle params are f32 on the N64 (o32 passes them in GPRs
-// either way, and the body never uses them), but a host ABI that splits float
-// and integer argument registers places the 6th arg (outFlags) differently
+// D253: the three middle params are f32 on the N64 (o32 ABI passes them in
+// GPRs either way, and the body never uses them), but on x86-64 SysV the
+// float/int class split puts the 6th arg (outFlags) in a different register
 // depending on their declared type. The caller passes through the
 // standTileLocusCallback_B_t typedef (f32 f32 f32), so this definition must
-// match it or outFlags lands in the wrong register: a stale register read and
-// a SEGV on the FORCECROUCH/LADDER store. From upstream 1db6992e.
+// match it or outFlags lands in the wrong register (stale %r9 -> SEGV on the
+// FORCECROUCH/LADDER store).
 s32 stanCheckLinkedSpecialTile(StandTile *tile, s32 pointIdx, f32 arg2, f32 arg3, f32 arg4, s32 *outFlags);
 s32 sub_GAME_7F0B21B0(StandTile **tileStack, f32 target_x, f32 target_z, f32 radius, s32 *rooms, s32 *count_rtn, s32 bufMax);
 f32 getShortest2dDispToInfTripleEdge(StandTile *tile, s32 start3index, f32 p_x, f32 p_z);
@@ -271,34 +279,13 @@ void stanBuildRoomData(void)
     dword_CODE_bss_8007B9DC = 0;
 
     // Must remain on one line for matching.
-    for (k = 0; k < 139; k++) firststaninroom[k] = NULL;
+    for (k = 0; k < STAN_MAX_ROOMS; k++) firststaninroom[k] = NULL;
 
     tile = stan_prefix->ptr_firstroom;
 
-#if defined(PORT)
-    /* TEMP D69: log the tile walk (env GE_D69STAN=1) */
-    if (getenv("GE_D69STAN")) {
-        osSyncPrintf("D69stan start tile=%p firstroom_raw=%p\n",
-                     (void *)tile, (void *)stan_prefix->ptr_firstroom);
-    }
-#endif
 
     while (*(u32 *)tile)
     {
-#if defined(PORT)
-        /* TEMP D69: log the tile walk (env GE_D69STAN=1) */
-        if (getenv("GE_D69STAN")) {
-            static s32 s_n = 0;
-            s32 pc = tile->tail.hdrTail.pointCount & 0xf;
-            if (s_n < 20 || pc == 0 || list_of_tilesizes[pc] == 0)
-                osSyncPrintf("D69stan n=%d tile=%p room=%d mid=%04x "
-                             "tail=%04x pc=%d sz=%d\n",
-                             (int)s_n, (void *)tile, tile->room,
-                             (u16)tile->mid.half, (u16)tile->tail.half,
-                             (int)pc, (int)list_of_tilesizes[pc]);
-            s_n++;
-        }
-#endif
         if (tile->room != lastRoom)
         {
             lastRoom = tile->room;
@@ -3148,37 +3135,6 @@ struct StandTilePoint *stanMatchTileName(char *id)
 
     tile = stan_prefix->ptr_firstroom;
 
-#ifdef PORT
-    if (getenv("GE_D88")) {
-        s32 iters = 0;
-        StandTilePoint *t0 = tile;
-        fprintf(stderr, "D88 stanMatchTileName id=%s hi=%04x lo=%02x stan_prefix=%p firstroom=%p\n",
-                id, stanIdHi, stanIdLo, (void *)stan_prefix, (void *)tile);
-        while (*(u32 *)tile != 0) {
-            if ((u16)tile->x == stanIdHi) {
-                if (*((u8 *)&tile->y) == stanIdLo) {
-                    fprintf(stderr, "D88   matched after %d iters tile=%p\n", iters, (void *)tile);
-                    return tile;
-                }
-            }
-            tmp = tile->link;
-            tile = (StandTilePoint *)((u8 *)tile +
-                list_of_tilesizes[(tmp >> 12) & 0xf]);
-            iters++;
-            if (iters < 20 || (iters % 5000) == 0) {
-                fprintf(stderr, "D88   iter=%d tile=%p tmp(link)=%04x stride=%d delta_from_start=%lld\n",
-                        iters, (void *)tile, (u16)tmp, list_of_tilesizes[(tmp >> 12) & 0xf],
-                        (long long)((u8 *)tile - (u8 *)t0));
-            }
-            if (iters > 200000) {
-                fprintf(stderr, "D88   ABORT runaway walk\n");
-                return NULL;
-            }
-        }
-        fprintf(stderr, "D88   no match, %d iters\n", iters);
-        return NULL;
-    }
-#endif
 
     while (*(u32 *)tile != 0) {
         if ((u16)tile->x == stanIdHi) {
@@ -3225,25 +3181,27 @@ void sub_GAME_7F0B2F00(StandTilePoint** arg0) {
 
 void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 origBase, u8 *newBase)
 {
+#ifdef PORT
+    intptr_t delta;
+#else
     s32 delta;
+#endif
     void **roomPtr;
     StandTile *tile;
     u8 *tileSizes;
     
+#ifdef PORT
+    delta = ((intptr_t) newBase) - origBase;
+#else
     delta = ((s32) newBase) - origBase;
+#endif
     stan_prefix = file;
     
     #ifdef DEBUG
     assert(*r==0);
     #endif
   
-#ifdef PORT
-    /* ptr_firstroom still holds a file-relative address here, and delta
-     * rebases it into the window, so the result needs the base. */
-    standTileStart = (StandTile *)((u8 *)N64_TO_HOST((u32)((s32)(uintptr_t)file->ptr_firstroom + delta)) - 0x80);
-#else
-    standTileStart = (StandTile *)(((s32)file->ptr_firstroom + delta) - 0x80);
-#endif
+    standTileStart = PORT_N64PTR(StandTile, ((s32)file->ptr_firstroom + delta) - 0x80);
     ptr_firstroom_0 = (s32)file->ptr_firstroom + delta;
     
     newBase = list_of_tilesizes;
@@ -3253,13 +3211,7 @@ void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 ori
     {
         do
         {
-#ifdef PORT
-            /* Rebase straight to a host pointer so every later dereference of
-             * these slots works without further conversion. */
-            *roomPtr = N64_TO_HOST((u32)((s32)(uintptr_t)(*roomPtr) + delta));
-#else
-            *roomPtr = (void *) ((s32) (*roomPtr) + delta);
-#endif
+            *roomPtr = PORT_N64PTR(void, (s32)(*roomPtr) + delta);
             roomPtr++;
         }
         while (*roomPtr != NULL);
@@ -3276,13 +3228,8 @@ void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 ori
             // Fake but required for matching.
             if (tile->tail.half);
             
-#ifdef PORT
-            tile = (StandTile *)((u8 *)tile
+            tile = PORT_N64PTR(StandTile, (s32)tile
                 + (tileSizes = newBase)[(tile->tail.half >> 0xc) & 0xf]);
-#else
-            tile = (StandTile *)((s32)tile
-                + (tileSizes = newBase)[(tile->tail.half >> 0xc) & 0xf]);
-#endif
         } 
         while (*(s32 *) tile != 0);
     }

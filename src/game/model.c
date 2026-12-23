@@ -1,6 +1,3 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <ultra64.h>
 #ifdef PORT /* TEMP D51 */
 #include <stdio.h>
@@ -16,11 +13,28 @@
 #include "initunk_005520.h"
 #include "math_asinfacosf.h"
 #include "math_floor.h"
+
+/* MACOS-ADDR-WINDOW/M2: ModelAnimation.bitDescriptors/bitStream are u32 fields holding N64
+ * addresses (D32: the blob base is added by expand_ani_table_entries). Re-base
+ * where they become pointers; identity at PORT_ADDR_BASE == 0. */
+#if defined(PORT)
+#include "portaddr.h"
+#else
+/* N64 build: the port address window is the identity (see port_addr.h). */
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #include "math_ceil.h"
 #include "math_unk_05A9E0.h"
 #include "objecthandler.h"
 #include "quaternion.h"
 #include "random.h"
+#ifdef PORT
+#include "envflag.h"   /* cached getenv for hot-path probes */
+#ifdef PORT
+#include "xblaprops.h"
+#include "xblachr.h"   /* D944 */
+#endif
+#endif
 
 
 typedef struct ModelGroupMtxBuildArg {
@@ -78,6 +92,11 @@ Model *modelmgrInstantiateModel(ModelFileHeader *header)
             /* PC port (D53.2): this buffer is used as a struct Model via the
              * same type-pun as g_ModelSlots; on PC that struct is 0xE8 bytes,
              * not the N64 0x20 slot size. */
+            {
+                static int fb = 0;
+                osSyncPrintf("modelmgr: STAGE model fallback #%d (numRecords=%d)\n",
+                             ++fb, (int)header->numRecords);
+            }
             model = mempAllocBytesInBank(sizeof(struct Model), MEMPOOL_STAGE);
 #else
             model = mempAllocBytesInBank(0x20, MEMPOOL_STAGE);
@@ -124,15 +143,6 @@ Model *modelmgrInstantiateModel(ModelFileHeader *header)
 
     if (model != NULL) 
     {
-#ifdef PORT /* TEMP D51 */
-        if (getenv("GE_D51")) {
-            static FILE *f = NULL;
-            if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
-            fprintf(f, "INST model=%p header=%p numRecords=%d rwdata=%p rwdatalen=%d lvreset=%d\n",
-                    (void *)model, (void *)header, header->numRecords,
-                    (void *)rwdata, rwdatalen, g_ModelIsLvResetting);
-        }
-#endif
         modelInit(model, header, rwdata);
         ((struct ModelSlot *)model)->unk02 = rwdatalen;
     }
@@ -226,32 +236,10 @@ Model *modelmgrInstantiateModelWithAnim(ModelFileHeader *modelFileHeader)
             }
         }
 #endif
-#ifdef PORT /* TEMP D56: log slot-scan outcome incl. failure */
-        if (getenv("GE_D56")) {
-            fprintf(stderr, "[D56] animInstantiate header=%p numRecords=%d maxslots=%d newModel=%p\n",
-                    (void *)modelFileHeader, modelFileHeader->numRecords,
-                    g_MaxAnimModelSlots, (void *)newModel);
-            if (newModel == NULL) {
-                for (i2 = 0; i2 < g_MaxAnimModelSlots; i2++)
-                    fprintf(stderr, "[D56]   slot%d unk08=%d unk10=%p unk02=%d\n", i2,
-                            g_AnimModelSlots[i2].unk08, g_AnimModelSlots[i2].unk10,
-                            g_AnimModelSlots[i2].unk02);
-            }
-        }
-#endif
     }
 
     if (newModel != NULL) 
     {
-#ifdef PORT /* TEMP D51 */
-        if (getenv("GE_D51")) {
-            static FILE *f = NULL;
-            if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
-            fprintf(f, "INSTA model=%p header=%p numRecords=%d rwdatas=%p rwdatalen=%d lvreset=%d\n",
-                    (void *)newModel, (void *)modelFileHeader, modelFileHeader->numRecords,
-                    (void *)rwdatas, rwdatalen, g_ModelIsLvResetting);
-        }
-#endif
         animInit(newModel, modelFileHeader, rwdatas);
         newModel->rwdatalen = rwdatalen;
     }
@@ -543,15 +531,6 @@ union ModelRwData* modelGetNodeRwData(Model *Objinst, ModelNode *root)
     }
 
 #ifdef PORT
-    /* TEMP D51: trace rwdata pool addressing */
-    if (getenv("GE_D51")) {
-        static FILE *f = NULL;
-        if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
-        fprintf(f, "GND obj=%p datas=%p idx=%d rwdatalen=%d op=%d data=%p res=%p\n",
-                (void *)Objinst, (void *)data, index, Objinst->rwdatalen,
-                root->Opcode & 0xff, (void *)data,
-                (void *)&data[index]);
-    }
     return (union ModelRwData *)&data[index];
 #else
     return &data[index];
@@ -828,14 +807,6 @@ void setsubroty(Model *model, f32 angle)
 
 void modelSetScale(Model *objinst, f32 scale)
 {
-#ifdef PORT /* TEMP D56: identify the crashing caller */
-    static int d56count = 0;
-    if (getenv("GE_D56")) {
-        fprintf(stderr, "[D56] modelSetScale #%d objinst=%p scale=%.4f ret=%p\n",
-                d56count++, (void *)objinst, scale,
-                __builtin_return_address(0));
-    }
-#endif
     objinst->scale = scale;
 }
 
@@ -1028,14 +999,7 @@ u16 modelAnimReadRootMotionValue(ModelAnimation *anim, s32 fieldIndex, s32 extra
     u8 bitsThisRead;
 
     result = 0;
-#ifdef PORT
-    /* bitDescriptors and bitStream are u32 fields holding N64 addresses (D32).
-     * The window base is 4 GiB-aligned, so the stored value is the offset and
-     * only the dereference needs the base added back. */
-    desc = (ModelAnimBitField *)N64_TO_HOST(anim->bitDescriptors) + fieldIndex;
-#else
-    desc = (ModelAnimBitField *)anim->bitDescriptors + fieldIndex; // D32: u32 -> ptr
-#endif
+    desc = PORT_N64PTR(struct ModelAnimBitField, anim->bitDescriptors) + fieldIndex; // D32: u32 -> ptr (MACOS-ADDR-WINDOW/M2 re-base)
     bitsRemaining = desc->bitCount;
 
     if (bitsRemaining > 0)
@@ -1043,11 +1007,7 @@ u16 modelAnimReadRootMotionValue(ModelAnimation *anim, s32 fieldIndex, s32 extra
         totalBitOffset = extraBitOffset + desc->bitOffset;
         byteIndex = totalBitOffset >> 3;
         totalBitOffset &= 7;
-#ifdef PORT
-        byteptr = (u8 *)N64_TO_HOST(anim->bitStream) + byteIndex;
-#else
-        byteptr = (u8 *)anim->bitStream + byteIndex; // D32: u32 -> ptr
-#endif
+        byteptr = PORT_N64PTR(u8, anim->bitStream) + byteIndex; // D32: u32 -> ptr (MACOS-ADDR-WINDOW/M2 re-base)
         bitsThisRead = 8 - totalBitOffset;
 
         if (bitsRemaining >= bitsThisRead)
@@ -1140,6 +1100,33 @@ f32 sub_GAME_7F06D3F4(s32 jointnum, s32 flip, ModelSkeleton *skeleton, ModelAnim
     pos->x = (f32)tmp[0];
     pos->y = (f32)tmp[1];
     pos->z = (f32)tmp[2];
+
+#ifdef PORT
+    /* GE_D193B=1 (D193): raw root-motion decode trace. Rate-limited. Logs the
+     * joint index, the mtx base channel index, the decoded s16 translation
+     * triple straight out of the anim bitstream, and the derived angle. This
+     * is the value that scales every scripted/AI character's travel distance
+     * (model.c:3060+ multiplies it by model->scale*anim_translation_scale and
+     * accumulates it into the chr root position). Compare magnitudes against a
+     * clean N64 decomp build of the same anim/frame to catch a bitstream /
+     * ModelSkeleton.Joints-stride / descriptor decode divergence. */
+    {
+        static int d193b = -1;
+        static unsigned d193b_n = 0;
+        if (d193b < 0) d193b = getenv("GE_D193B") != NULL;
+        if (d193b && (d193b_n++ % 97) == 0) {
+            s32 base = flip ? skeleton->Joints[jointnum].mtxB
+                            : skeleton->Joints[jointnum].mtxA;
+            fprintf(stderr,
+                "[D193B] joint=%d flip=%d base=%d frame=%d tmp=(%d,%d,%d) "
+                "angle=%u anim=%p bd=%08x bs=%08x njoints=%d\n",
+                (int)jointnum, (int)flip, (int)base, (int)frame,
+                (int)tmp[0], (int)tmp[1], (int)tmp[2], (unsigned)angle,
+                (void *)anim, (unsigned)anim->bitDescriptors,
+                (unsigned)anim->bitStream, (int)skeleton->numjoints);
+        }
+    }
+#endif
 
     return ((f32)angle * M_TAU_F) / M_U16_MAX_VALUE_F;
 }
@@ -1572,15 +1559,6 @@ void sub_GAME_7F06DB5C(ModelRenderData *arg0, Model *arg1, ModelNode *arg2, quat
 /**
  * Address: 7F06DE04
  */
-#ifdef PORT
-/* unk34/unk38/unk64/unk68 hold what loadAnimationFrame returned, which is an
- * N64 address: either anim->address + frame*frameSize, or the aligned window
- * offset of the scratch buffer. Both need the base to be dereferenced. */
-#define ANIMBITS(v) ((u8 *)N64_TO_HOST(v))
-#else
-#define ANIMBITS(v) ((u8 *)(v))
-#endif
-
 u32 modelAnimReadBitsAsU16Angle(u8 *bitstream, u8 width, u32 bitOffset)
 {
     u32 value = 0;
@@ -1706,24 +1684,24 @@ void process_02_position(ModelRenderData *arg0, Model *model, ModelNode *node)
 
     rot1 = D_80036094;
     
-    sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, ANIMBITS(model->unk34), &rot1);
+    sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, PORT_N64PTR(u8, model->unk34), &rot1);
 
     if (model->unk2c != 0.0f)
     {
         rot2 = D_800360A0;
-        sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, ANIMBITS(model->unk38), &rot2);
+        sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, PORT_N64PTR(u8, model->unk38), &rot2);
         sub_GAME_7F06D160(&rot1, &rot2, model->unk2c);
     }
 
     if (model->unk84 != 0.0f)
     {
         rot3 = D_800360AC;
-        sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, ANIMBITS(model->unk64), &rot3);
+        sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, PORT_N64PTR(u8, model->unk64), &rot3);
 
         if (model->unk5c != 0.0f)
         {
             rot4 = D_800360B8;
-            sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, ANIMBITS(model->unk68), &rot4);
+            sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, PORT_N64PTR(u8, model->unk68), &rot4);
             sub_GAME_7F06D160(&rot3, &rot4, model->unk5c);
         }
 
@@ -1902,18 +1880,18 @@ void process_03_unknown(ModelRenderData *renderData, Model *model, ModelNode *no
     jointIndex = rodata->JointID;
     skeleton = model->obj->Skeleton;
 
-    angle = sub_GAME_7F06E540(jointIndex, model->gunhand, skeleton, model->anim, ANIMBITS(model->unk34));
+    angle = sub_GAME_7F06E540(jointIndex, model->gunhand, skeleton, model->anim, PORT_N64PTR(u8, model->unk34));
 
     if (model->unk2c != 0.0f) {
-        tmp = sub_GAME_7F06E540(jointIndex, model->gunhand, skeleton, model->anim, ANIMBITS(model->unk38));
+        tmp = sub_GAME_7F06E540(jointIndex, model->gunhand, skeleton, model->anim, PORT_N64PTR(u8, model->unk38));
         angle = sub_GAME_7F06D0CC(angle, tmp, model->unk2c);
     }
 
     if (model->unk84 != 0.0f) {
-        tmp = sub_GAME_7F06E540(jointIndex, model->unk25, skeleton, model->anim2, ANIMBITS(model->unk64));
+        tmp = sub_GAME_7F06E540(jointIndex, model->unk25, skeleton, model->anim2, PORT_N64PTR(u8, model->unk64));
 
         if (model->unk5c != 0.0f) {
-            tmp2 = sub_GAME_7F06E540(jointIndex, model->unk25, skeleton, model->anim2, ANIMBITS(model->unk68));
+            tmp2 = sub_GAME_7F06E540(jointIndex, model->unk25, skeleton, model->anim2, PORT_N64PTR(u8, model->unk68));
             tmp = sub_GAME_7F06D0CC(tmp, tmp2, model->unk5c);
         }
 
@@ -1969,11 +1947,39 @@ void modelUpdateDistanceRelations(Model* model, ModelNode* node)
     else
     {
         distance = -mtx->m[3][2] * getPlayer_c_lodscalez();
+#ifdef PORT
+        /* D953: c_lodscalez is built from the RENDERED fovy (D222), so a
+         * wider Video.FovScale moved every model's LOD switch closer (x1.7
+         * at 150) and models swapped detail more often while turning.
+         * Rescale to the game's own fovy (port/src/video.c
+         * portLodScaleOwnFov; zoom kept, identity at the defaults). */
+        {
+            extern f32 portLodScaleOwnFov(void);
+            distance *= portLodScaleOwnFov();
+        }
+#endif
 
         if (g_ModelDistanceScale != 1)
         {
             distance *= g_ModelDistanceScale;
         }
+
+#ifdef PORT
+        /* D249/D218 follow-up: Video.LodDistance. Composed on top of (not
+         * replacing) g_ModelDistanceScale so it doesn't fight the game's own
+         * transient overrides (chr.c's 0.3125f close-up scale, the
+         * modelSetDistanceDisabled front-end/menu paths above). A smaller
+         * distance here reads as "closer" to the MinDistance/MaxDistance
+         * test below, so a multiplier < 1.0 keeps full-detail LOD children
+         * visible farther out (more detail, more cost); > 1.0 drops to the
+         * lower LOD sooner (less detail, cheaper) -- a real performance
+         * lever, independent of Video.DrawDistance's fog/far-clip distance.
+         * Identity at the Video.LodDistance=100 default. */
+        {
+            extern f32 portLodDistanceMultiplier(void);
+            distance *= portLodDistanceMultiplier();
+        }
+#endif
     }
 
     if (distance > rodata->LOD.MinDistance * model->scale || rodata->LOD.MinDistance == 0)
@@ -2696,8 +2702,26 @@ void modelCopyAnimForMerge(Model *model, f32 timemerge)
 }
 
 
+#ifdef PORT
+/* D311 (M-194): the upstream poison source is still unknown -- GDB caught
+ * oldspeed=-1.75e18 / newspeed=-3.2e7 but not which call first wrote a
+ * garbage speed. Every write of model->speed funnels through
+ * modelSetAnimSpeed (startframe<=0 path) or modelSetAnimation2, so flag any
+ * anomalous value entering OR already resident at those two choke points.
+ * Fires only on |v|>1e4 or NaN -- silent in healthy play; the line pins the
+ * exact transition that poisons the model. Same unconditional-on-fire
+ * pattern as the D156 guards (which log when they fire, no env var). */
+static int d311Anomalous(f32 v) { return (v != v) || (v > 10000.0f) || (v < -10000.0f); }
+#endif
+
 void modelSetAnimation2(Model *model, ModelAnimation *anim, s32 flip, f32 frame, f32 speed, f32 arg5)
 {
+#ifdef PORT
+    if (model != NULL && d311Anomalous(speed)) {
+        osSyncPrintf("D311: setanimation2 ANOMALY in=%.6g resident=%.6g frame=%.6g model=%p\n",
+                     (double)speed, (double)model->speed, (double)frame, (void *)model);
+    }
+#endif
     s32 hadNoAnim = !model->anim;
     s32 padding;
     s32 type;
@@ -2913,6 +2937,15 @@ void sub_GAME_7F06FE44(Model *model, s32 arg1) {
 }
 
 void modelSetAnimSpeed(Model *model, f32 anim_speed, f32 startframe) {
+#ifdef PORT
+    if (model != NULL && (d311Anomalous(anim_speed) || d311Anomalous(model->speed))) {
+        osSyncPrintf("D311: setanimspeed ANOMALY in=%.6g resident=%.6g startframe=%.6g "
+                     "oldspeed=%.6g newspeed=%.6g timespeed=%.6g model=%p\n",
+                     (double)anim_speed, (double)model->speed, (double)startframe,
+                     (double)model->oldspeed, (double)model->newspeed,
+                     (double)model->timespeed, (void *)model);
+    }
+#endif
 
     if (startframe > 0.0f) {
         model->timespeed = startframe;
@@ -3157,7 +3190,26 @@ void modelSetAnimFrame2WithChrStuff(Model *model, f32 framea, f32 frameb, f32 fr
              * NaN. */
             if (!(frameb > -1.0e6f && frameb < 1.0e6f))
             {
-                frameb = framea;
+                frameb = (framea > -1.0e6f && framea < 1.0e6f) ? framea : 0.0f;
+            }
+            /* D311 (RULE-2-SIGNOFF 2026-09-19, release review: user approved
+             * retention as the stability-maximizing option; classified as a
+             * defensive guard against non-finite state in the same class as
+             * the accepted D156 guards -- it only fires on poison values that
+             * indicate an already-broken state, and snaps to a valid frame
+             * rather than altering any legitimate animation):
+             * the original guard only validated frameb. If framea
+             * (model->animframe1) is ALREADY poisoned, "frameb = framea" left
+             * both garbage and floorFloatToInt saturated the two near-equal
+             * huge floats to far-apart ints -- observed live in Caverns:
+             * framea=frameb=-1.67e31 -> curframe=-966612173, endframe=INT_MAX,
+             * ~3.1e9 loop iterations = permanent hang (D156 guard had fired
+             * upstream but passed the poison through). Validate framea too;
+             * with both snapped to 0 the loop does ~0 iterations and the
+             * animframe1 rewrite at :3447 heals the stored state next tick. */
+            if (!(framea > -1.0e6f && framea < 1.0e6f))
+            {
+                framea = (frameb > -1.0e6f && frameb < 1.0e6f) ? frameb : 0.0f;
             }
 #endif
 
@@ -3373,6 +3425,64 @@ void modelSetAnimFrame2WithChrStuff(Model *model, f32 framea, f32 frameb, f32 fr
             va = modelptr->framea;
             vb = modelptr->frameb;
 
+#ifdef PORT
+            /* D329 (RULE-2-SIGNOFF 2026-09-23, user approved): tick-
+             * granularity fix. The per-frame loop above only writes
+             * framea/frameb when floor(frame) crosses an integer. N64 GE
+             * renders at ~20-30 fps, so modelTickAnim folds 2-3 ticks into
+             * this call and any attack-speed advance (0.5-0.8/tick) crosses
+             * at once; the port at 60 fps folds 1 tick, which does not. A
+             * pair clamped equal by an earlier endframe (aim hold: both at
+             * ceil(H)) is then re-emitted stale after the endframe is raised
+             * (actor_fire_or_aim_at_target_update -> chrlvAttackActionRelated
+             * changes only the endframe) and the sub-frame progress below is
+             * discarded every call -> permanent pin (D318/D320). Only when
+             * the loop did not run, progress was requested, and the CURRENT
+             * endframe no longer blocks the next frame, re-derive frameb the
+             * way modelSetAnimFrame does, so the model advances at the rate
+             * the N64 does. Genuine holds (endframe still at the frame) and
+             * every >=2-tick call are untouched. */
+            /* GE_D329=0 disables (A/B only); GE_D329LOG=1 logs each trigger
+             * (capped). Both cached -- this is a per-model per-frame path. */
+            static s32 s_d329 = -1;
+            static s32 s_d329log = 0;
+            static s32 s_d329n = 0;
+
+            if (s_d329 < 0)
+            {
+                const char *e = getenv("GE_D329");
+
+                s_d329 = !(e && e[0] == '0');
+                s_d329log = (getenv("GE_D329LOG") != NULL);
+            }
+
+            if (s_d329 && (vb == va)
+                && (forward ? ((endframe < floorFloatToInt(framea) + 1) && (framea < frameb))
+                            : ((ceilFloatToInt(framea) - 1 < endframe) && (frameb < framea))))
+            {
+                s32 next = modelConstrainOrWrapAnimFrame(forward ? va + 1 : va - 1, modelptr->anim, modelptr->endframe);
+
+                if (next == (forward ? va + 1 : va - 1))
+                {
+                    if (s_d329log && s_d329n < 2000)
+                    {
+                        extern s32 g_GlobalTimer;
+                        extern s32 g_ClockTimer;
+
+                        s_d329n++;
+                        osSyncPrintf("D329: t=%d clk=%d model=%p va=%d next=%d framea=%.4f frameb=%.4f "
+                                     "endframe=%.4f speed=%.4f playspeed=%.4f\n",
+                                     (int) g_GlobalTimer, (int) g_ClockTimer, (void *) modelptr, (int) va,
+                                     (int) next, (double) framea, (double) frameb,
+                                     (double) modelptr->endframe, (double) modelptr->speed,
+                                     (double) modelptr->playspeed);
+                    }
+                    modelptr->frameb = next;
+                    vb = next;
+                }
+            }
+#endif
+
             if (vb == va)
             {
                 modelptr->unk2c = 0.0f;
@@ -3531,6 +3641,7 @@ void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
             }
 
             speed = model->speed;
+
             frame += playspeed * speed;
 
             if (model->anim2 != NULL) 
@@ -3653,18 +3764,39 @@ void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
             {
                 ge_d156_logged = 1;
                 fprintf(stderr,
-                    "[D156] bad anim frame guarded: frame=%g animframe1=%g "
+                    "[D156] bad anim frame guarded: model=%p frame=%g animframe1=%g "
                     "speed=%g playspeed=%g newspeed=%g oldspeed=%g "
                     "timespeed=%g elapsespeed=%g unkb0=%g unk88=%g anim=%p\n",
-                    (double)frame, (double)model->animframe1,
+                    (void *)model, (double)frame, (double)model->animframe1,
                     (double)model->speed, (double)model->playspeed,
                     (double)model->newspeed, (double)model->oldspeed,
                     (double)model->timespeed, (double)model->elapsespeed,
                     (double)model->unkb0, (double)model->unk88,
                     (void *)model->anim);
+                /* TEMP D294: hexdump the struct to identify the overwriter. */
+                {
+                    const unsigned char *p = (const unsigned char *)model;
+                    int i;
+                    fprintf(stderr, "[D156] model=%p bytes:", (void *)model);
+                    for (i = 0; i < 128; i++) { if ((i & 15) == 0) fprintf(stderr, "\n  +%02x: ", i); fprintf(stderr, "%02x ", p[i]); }
+                    fprintf(stderr, "\n");
+                }
                 fflush(stderr);
             }
+            /* D311: heal the stored state BEFORE falling back to it -- if
+             * animframe1 is the poison source, "frame = animframe1" would just
+             * re-derive garbage every tick and pin the anim forever. Snapping
+             * it to 0 (a valid frame; modelConstrainOrWrapAnimFrame clamps
+             * further) lets normal accumulation resume next tick. */
+            if (!(model->animframe1 > -1.0e6f && model->animframe1 < 1.0e6f))
+            {
+                model->animframe1 = 0.0f;
+            }
             frame = model->animframe1;
+        }
+        if (!(model->animframe2 > -1.0e6f && model->animframe2 < 1.0e6f))
+        {
+            model->animframe2 = 0.0f;
         }
         if (!(frame2 > -1.0e6f && frame2 < 1.0e6f))
         {
@@ -4326,9 +4458,25 @@ void modelApplyCullMode(ModelRenderData *renderdata)
 }
 
 
+#ifdef PORT
+/* D1002 (XBLA HD first-person guns, pre-approved inert hook): the model whose
+ * DL node is being drawn, set by the caller; port/src/xblapropsdraw.c */
+static Model *s_gundlModel;
+extern void *xblagunNodeGdl(const void *model, const void *node, const void *orig, const void *base);
+#endif
+
 void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
 {
     ModelRoData_DisplayListRecord* rodata = &arg1->Data->DisplayList;
+#ifdef PORT
+    Gfx *hdgun = NULL;
+    int hdgunon = 0;
+    if (renderdata->unk18 == 0 && rodata->Primary)
+    {
+        hdgun = (Gfx *)xblagunNodeGdl(s_gundlModel, arg1, rodata->Primary, rodata->BaseAddr);
+        hdgunon = hdgun != NULL;   /* this node is drawn by the HD gun */
+    }
+#endif
 
     if (renderdata->unk18 == 0)
     {
@@ -4358,23 +4506,28 @@ void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
                 modelApplyRenderModeType2(renderdata);
             }
 
-#if defined(PORT)
-        /* TEMP D63: log Primary/Secondary before emit (env GE_D63=1) */
-        if (getenv("GE_D63") && ((renderdata->flags & 1) && rodata->Primary))
-            osSyncPrintf("D63 modelRenderNodeGundl Primary=%p Secondary=%p BaseAddr=%p ModelType=%d\n",
-                         (void *)rodata->Primary, (void *)rodata->Secondary,
-                         (void *)rodata->BaseAddr, (int)rodata->ModelType);
-#endif
+#ifdef PORT
+            gSPDisplayList(renderdata->gdl++, hdgun ? hdgun : rodata->Primary);
+#else
             gSPDisplayList(renderdata->gdl++, rodata->Primary);
+#endif
 
-            if ((rodata->ModelType == 3) && rodata->Secondary)
+            if ((rodata->ModelType == 3) && rodata->Secondary
+#ifdef PORT
+                && !hdgunon   /* D1002: the HD gun carries its own translucent leaf */
+#endif
+                )
             {
                 modelApplyRenderModeType3(renderdata, 0);
                 gSPDisplayList(renderdata->gdl++, rodata->Secondary);
             }
         }
 
-        if ((renderdata->flags & 2) && rodata->Primary && (rodata->ModelType == 4) && rodata->Secondary)
+        if ((renderdata->flags & 2) && rodata->Primary && (rodata->ModelType == 4) && rodata->Secondary
+#ifdef PORT
+            && !hdgunon
+#endif
+            )
         {
             gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_COL1, osVirtualToPhysical(rodata->BaseAddr));
 
@@ -4551,9 +4704,94 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
 
                 gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_VTX, osVirtualToPhysical(rwdata->DisplayListCollisions.Vertices));
 
+#ifdef PORT
+                /* XBLA HD props (port/src/xblapropsdraw.c): the HD mesh on the
+                 * model's first DL node, nothing on its others; NULL (HD off,
+                 * no dump, no fitted row) keeps the N64 list. Draw-only:
+                 * matrices, collision and animation stay the model's own. */
+                {
+                    /* D944: an HD character body (port/src/xblachr.c) first */
+                    extern void *xblaChrNodeGdl(const void *model, const void *node, const void *orig, const void *base);
+                    Gfx *hd = (Gfx *)xblaChrNodeGdl(model, node, rwdata->DisplayListCollisions.gdl, rodata->DisplayListCollisions.BaseAddr);
+                    if (!hd)
+                        hd = (Gfx *)xblapropsNodeGdl(model->obj, node, rwdata->DisplayListCollisions.gdl, rodata->DisplayListCollisions.BaseAddr);
+                    gSPDisplayList(renderdata->gdl++, hd ? hd : rwdata->DisplayListCollisions.gdl);
+                    /* D1017 (C2, Dab xblamesh.c:11013): a tinted pane's far grey over the HD pane, by the opacity the game
+                     * gave it (PropType 9, envcolour >> 8). NULL for every model without one: inert. */
+                    {
+                        /* the glass panes, with the primitive alpha laid over their own: the game's pane opacity under PropType 9
+                         * (a tinted pane, a windowed door), nought elsewhere (Dab xblamesh.c:11003-11010) */
+                        extern void *xblapropsNodeGlassGdl(const void *obj, const void *node);
+                        Gfx *glass = (Gfx *)xblapropsNodeGlassGdl(model->obj, node);
+                        if (glass)
+                        {
+                            /* the panes blend: the game's own translucent mode for this model type (its secondary list's), the HD
+                             * list sets none for a prop - under the primary's opaque mode the pane ignored its alpha - then the
+                             * primary's again for what follows */
+                            const s32 mtype = rodata->DisplayListCollisions.ModelType;
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, FALSE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, FALSE);
+                            gDPSetPrimColor(renderdata->gdl++, 0, 0, 0, 0, 0,
+                                            renderdata->PropType == PROP_TYPE_SMOKE+1 ? ((renderdata->envcolour.word >> 8) & 0xFF) : 0);
+                            gSPDisplayList(renderdata->gdl++, glass);
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, TRUE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, TRUE);
+                        }
+                    }
+                    {
+                        /* D1018 (C1, Dab's reflection pass): a reflecting prop's sky and landscape, added over its picture. NULL for
+                         * every model without one: inert. */
+                        extern void *xblapropsNodeReflGdl(const void *obj, const void *node);
+                        Gfx *refl = (Gfx *)xblapropsNodeReflGdl(model->obj, node);
+                        if (refl)
+                        {
+                            /* added over the picture, so blended: the translucent mode for the model type, the primary's after */
+                            const s32 mtype = rodata->DisplayListCollisions.ModelType;
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, FALSE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, FALSE);
+                            gSPDisplayList(renderdata->gdl++, refl);
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, TRUE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, TRUE);
+                        }
+                    }
+                    if (renderdata->PropType == PROP_TYPE_SMOKE+1 && ((renderdata->envcolour.word >> 8) & 0xFF) != 0)
+                    {
+                        extern void *xblapropsNodeTintGdl(const void *obj, const void *node);
+                        Gfx *tint = (Gfx *)xblapropsNodeTintGdl(model->obj, node);
+                        if (tint)
+                        {
+                            /* at the pane's opacity, so blended: the translucent mode as for the pane, the primary's again after */
+                            const s32 mtype = rodata->DisplayListCollisions.ModelType;
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, FALSE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, FALSE);
+                            gSPDisplayList(renderdata->gdl++, tint);
+                            if (mtype == 4)
+                                modelApplyRenderModeType4(renderdata, TRUE);
+                            else if (mtype == 3)
+                                modelApplyRenderModeType3(renderdata, TRUE);
+                        }
+                    }
+                }
+#else
                 gSPDisplayList(renderdata->gdl++, rwdata->DisplayListCollisions.gdl);
+#endif
 
-                if (rodata->DisplayListCollisions.ModelType == 3 && rodata->DisplayListCollisions.Secondary)
+                if (rodata->DisplayListCollisions.ModelType == 3 && rodata->DisplayListCollisions.Secondary
+#ifdef PORT
+                    && !xblapropsModelIsHd(model->obj)   /* XBLA HD props: the HD mesh has its own translucent leaf */
+                    && !xblaChrModelIsHd(model->obj)     /* D944: nor an HD body */
+#endif
+                    )
                 {
                     modelApplyRenderModeType3(renderdata, FALSE);
                     gSPDisplayList(renderdata->gdl++, rodata->DisplayListCollisions.Secondary);
@@ -4565,7 +4803,12 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
         {
             union ModelRwData *rwdata = modelGetNodeRwData(model, node);
 
-            if (rwdata->DisplayListCollisions.gdl && rodata->DisplayListCollisions.ModelType == 4 && rodata->DisplayListCollisions.Secondary)
+            if (rwdata->DisplayListCollisions.gdl && rodata->DisplayListCollisions.ModelType == 4 && rodata->DisplayListCollisions.Secondary
+#ifdef PORT
+                && !xblapropsModelIsHd(model->obj)   /* XBLA HD props: the HD mesh has its own translucent leaf */
+                && !xblaChrModelIsHd(model->obj)     /* D944: nor an HD body */
+#endif
+                )
             {
                 gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_COL1, osVirtualToPhysical(rodata->DisplayListCollisions.BaseAddr));
 
@@ -5314,6 +5557,9 @@ void sub_GAME_7F074534(ModelRenderData* data, Model* model, ModelNode* node) {
         sub_GAME_7F074524(data, model, node);
         return;
     case MODELNODE_OPCODE_DL:
+#ifdef PORT
+        s_gundlModel = model;   /* D1002: the XBLA HD gun hook needs the model */
+#endif
         modelRenderNodeGundl(data, node);
         return;
     case MODELNODE_OPCODE_DLCOLLISION:
@@ -5879,27 +6125,57 @@ u32 *sub_GAME_7F07549C(void *arg0, f32 *arg1, f32 *arg2, ModelNode **nodeptr)
  * Address 7F0754BC.
  * Copy animation from ROM to RAM
 */
+#ifdef PORT
+u8 *loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
+#else
 s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
+#endif
 {
+#ifdef PORT
+    /* D457: the result is a frame-buffer address (host pointer), and the copy
+     * destination is computed at pointer width (was s32 ret / u32 dest). */
+    u8 *ret;
+    s32 source;
+    s32 frameSize;
+    uintptr_t dest;
+    u32 size;
+
+    ret = NULL;
+#else
     s32 ret;
     s32 source;
     s32 frameSize;
+#if defined(PORT)
+    /* MACOS-ADDR-WINDOW/M2: keep the buffer address at full pointer width (D59 buffer). */
+    uintptr_t dest;
+#else
     u32 dest;
+#endif
     u32 size;
 
     ret = 0;
+#endif
     frameSize = anim->unk0E >> 3; // divide by 8
 
     if (anim->address & 0x80000000) // If animation's address is in RAM
     {
         // Load that frame from RAM
+#ifdef PORT
+        ret = (u8 *)(uintptr_t)(u32)(anim->address + (frame * frameSize));
+#else
         ret = anim->address + (frame * frameSize);
+#endif
     }
     else if (D_80036414 != NULL) // should never be NULL after initAnimationsBuffer is called
     {
         // Get dest from this D_80036414 which points to an array. Align to 16 bytes.
+#ifdef PORT
+        dest = ((uintptr_t) (D_80036414->animBufferPtr2 + 15) >> 4) * 16;
+        ret = (u8 *)dest;
+#else
         dest = ((u32) (D_80036414->animBufferPtr2 + 15) >> 4) * 16;
         ret = dest;
+#endif
 
         // Get source of this animation in ROM with the offset of the frame we'll load
         source = anim->address + (frame * frameSize);
@@ -5914,15 +6190,7 @@ s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
         size = ((u32) (frameSize + 15) >> 4) * 16;
 
         // This copies one animation frame from ROM to the destination in RAM
-#ifdef PORT
-        /* dest is a window offset, derived by truncating animBufferPtr2,
-         * which is exactly the N64 semantics. The DMA target has to be a real
-         * pointer though. source is a cart address and piServiceDma converts
-         * it already. */
-        romCopy(N64_TO_HOST(dest), (void *) source, size);
-#else
-        romCopy((void* ) dest, (void* ) source, size);
-#endif
+        romCopy((void *)dest, (void *)source, size);
 
         // Increment this which serves nothing
         D_80036414->uselessPointer += 1;
@@ -5930,7 +6198,7 @@ s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
         // Set this to point to the end of the copied frame
         // This allows to copy another frame after this one
 #ifdef PORT
-        D_80036414->animBufferPtr2 = (char *)N64_TO_HOST(dest + size);
+        D_80036414->animBufferPtr2 = (char *)(dest + size);
 #else
         D_80036414->animBufferPtr2 = dest + size;
 #endif
@@ -5954,11 +6222,13 @@ void modelResetAnimationsScratchBuffer(void)
 
 
 #ifdef PORT
-/* var holds an N64 VMA and diff rebases it onto where the file was loaded, so
- * the sum is still an N64 address. Add the window base to make it a pointer. */
+/* D457: rebase at pointer width. The N64 form wraps the sum at 32 bits
+ * (`(u32)var + diff`), which truncates any file base at or above 4 GiB.
+ * `diff` is now an intptr_t (fileramaddr - vma) and `var` is read at full
+ * width (model slots hold the raw vma zero-extended). */
 #define PROMOTE(var) \
     if (var) \
-        var = (void *)N64_TO_HOST((u32)(uintptr_t)var + (u32)diff)
+        var = (void *)((uintptr_t)var + diff)
 #else
 #define PROMOTE(var) \
     if (var) \
@@ -5973,14 +6243,21 @@ void modelResetAnimationsScratchBuffer(void)
         var = (u32)((u32)var + diff)
 #endif
 
+#ifdef PORT
+void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, uintptr_t fileramaddr)
+{
+    intptr_t diff = (intptr_t)(fileramaddr - (uintptr_t)vma);
+#else
 void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr)
 {
     s32 diff = fileramaddr - vma;
+#endif
     s32 i;
 
     while (node)
     {
         u32 type = node->Opcode & 0xff;
+
         PROMOTE(node->Data);
         PROMOTE(node->Parent);
         PROMOTE(node->Next);
@@ -6014,7 +6291,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_DisplayListRecord* rodata = &node->Data->DisplayList;
                     PROMOTE(rodata->Vertices);
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6032,7 +6309,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                         PROMOTE(rodata->CollisionVertices[i].LinkedTo);
 #endif
                     }
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6056,7 +6333,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                         PROMOTE(rodata->Children[i].unk04);
                     }
 
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6075,14 +6352,14 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                         PROMOTE(rodata->Children[i].unk04);
                     }
 
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
             case MODELNODE_OPCODE_OP06:
                 {
                     ModelRoData_Op06Record* rodata = &node->Data->Op06;
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6120,7 +6397,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_Op11Record* rodata = &node->Data->Op11;
                     PROMOTE(rodata->unk0c[15]);
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6128,7 +6405,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_GunfireRecord* rodata = &node->Data->Gunfire;
                     PROMOTE(rodata->Image);
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6137,7 +6414,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                     ModelRoData_ShadowRecord* rodata = &node->Data->Shadow;
                     PROMOTE(rodata->image);
                     PROMOTE(rodata->Header);
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6145,7 +6422,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_DisplayListPrimaryRecord* rodata = &node->Data->DisplayListPrimary;
                     PROMOTE(rodata->Vertices);
-                    rodata->BaseAddr = (void *)fileramaddr;
+                    rodata->BaseAddr = PORT_N64PTR(void, fileramaddr);
                     break;
                 }
 
@@ -6176,8 +6453,13 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
 /**
  * Address 7F075A90.
 */
+#ifdef PORT
+void sub_GAME_7F075A90(ModelFileHeader *header, s32 vma, uintptr_t addr) {
+    intptr_t diff = (intptr_t)(addr - (uintptr_t)(u32)vma);
+#else
 void sub_GAME_7F075A90(ModelFileHeader *header, s32 vma, u32 addr) {
     s32 diff = addr - vma;
+#endif
     s32 i;
 
     for(i = 0;i < header->numSwitches;i++)
@@ -6333,13 +6615,6 @@ void modelInitRwData(Model *model, ModelNode *startnode)
 
     while (node)
     {
-#if defined(PORT) /* TEMP D86: trace node walk to catch the bad pointer before deref */
-        if (getenv("GE_D86")) {
-            fprintf(stderr, "[D86] modelInitRwData model=%p header=%p node=%p\n",
-                    (void *)model, (void *)(model ? model->obj : NULL), (void *)node);
-            fflush(stderr);
-        }
-#endif
         u32 type = node->Opcode & 0xFF;
 
         switch (type)

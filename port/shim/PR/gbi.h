@@ -136,5 +136,35 @@ typedef union {
 
 #define Gfx Gfx_le
 
+/*
+ * G_MTX_FLOATS (D909, the flag in Dab's roomTouchMtx/roomApplyMtx): the
+ * gSPMatrix source is a float matrix (Mtxf, 4x4 floats), not the N64 s15.16
+ * packing (Mtx).  The software RSP (port/fast3d/gfx_pc.cpp gfx_sp_matrix)
+ * copies it straight into its matrix state.  The N64 header reserves only
+ * 0x00-0x04 for the G_MTX flags, so 0x80 is free.  PORT-only: defined here
+ * because port/shim is first on the include path for every port TU and game
+ * TU; the N64 build never sees this file, and no N64 display list can carry
+ * the flag, so every consumer of it is a no-op on the stock path.
+ */
+#ifndef G_MTX_FLOATS
+#    define G_MTX_FLOATS 0x80
+#endif
+
+/*
+ * The gDP* display-list macros in the real gbi.h use _SHIFTL/_SHIFTR, which
+ * the N64 headers define in PR/mbi.h. A port TU that includes <PR/gbi.h>
+ * without <ultra64.h> (e.g. port/src/video.c) never reaches mbi.h; on Linux
+ * no other header in its include chain pulls it in, so the gDP* calls expand
+ * to implicit _SHIFTL()/_SHIFTR() function calls and fail to link (D402).
+ * Define them if absent. Guarded so a TU that also reaches mbi.h keeps
+ * mbi.h's own definitions.
+ */
+#ifndef _SHIFTL
+#    define _SHIFTL(v, s, w) ((u32)(((u32)(v) & ((0x01 << (w)) - 1)) << (s)))
+#endif
+#ifndef _SHIFTR
+#    define _SHIFTR(v, s, w) ((u32)(((u32)(v) >> (s)) & ((0x01 << (w)) - 1)))
+#endif
+
 #endif /* defined(PORT) */
 #endif /* _PORT_SHIM_GBI_H_ */

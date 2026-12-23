@@ -42,55 +42,53 @@
  *   ...            game heap (mempools / dyn / audio buffers)
  *   +0x2F4400  tlb block         -> mempool end (tlbmanageGetTlbAllocatedBlock)
  *   ...            free
- *   -0x0002D0  animations_frame_buffer (0x2D0, D59; dram_syms.s absolute sym)
- *   +0x800000  end of region (8 MB, like an 8-MB-RAM N64)
+ *   +0x700000  dyn vertex pool (D500, 2 x 384 KB)
+ *   +0x800000  end of the console-faithful layout
+ *   +0xF00000  GE_BIGDRAM: heap end + dyn vertex pool instead (portBigDram)
+ *   +0xFFFD30  animations_frame_buffer (0x2D0, D59; dram_syms.S absolute sym)
+ *  +0x1000000  end of region (16 MB mapped; pages commit on first touch)
  */
 
-#include <ultra64.h>
-#include <fr.h>
+/* D982: memfd_create() is a GNU extension: <sys/mman.h> declares it only
+ * under _GNU_SOURCE, which must come before the first system header (the old
+ * define sat after platform.h, which already pulls system headers in). Kept
+ * file-local, because a global -D_GNU_SOURCE breaks libultra.c (cpu_set_t). */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include "platform.h"
 #include "system.h"
-#include "n64mem.h"
+#include "portaddr.h"
+#include "xbla.h"
+#include <stdlib.h>
 
 #if defined(PLATFORM_WINDOWS)
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <stdio.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-#define DRAM_V1_BASE   0x70000000UL /* s32-safe "virtual" view */
-#define DRAM_K0_BASE   0x80000000UL /* KSEG0 mirror view */
-#define DRAM_SIZE      0x00800000UL /* 8 MB */
+#define DRAM_V1_BASE   PORT_DRAM_V1_BASE /* s32-safe "virtual" view (portaddr.h) */
+#define DRAM_K0_BASE   PORT_DRAM_K0_BASE /* KSEG0 mirror view (portaddr.h) */
+#define DRAM_SIZE      PORT_DRAM_SIZE    /* 8 MB (portaddr.h) */
 
-/*
- * Objects the game reaches by name that have to live in DRAM rather than in
- * host BSS. These were link-time absolute symbols (port/src/dram_syms.s);
- * they are ordinary pointers now, bound by dramBindSymbols() once the region
- * exists, because arm64 cannot reference an absolute symbol that sits further
- * than ADRP's +/-4 GB from the image. Offsets are unchanged.
- *
- * cfb_16       the two 320x240x16 framebuffers, replacing src/cfb.c.
- * _bssSegmentEnd  where boss.c starts the mempools.
- * animations_frame_buffer  animation scratch (D59); loadAnimationFrame()
- *              addresses it through s32 fields, so it must stay somewhere a
- *              u32 truncation can recover.
- */
-#define CFB16_OFS      0x00000000UL
-#define BSSEND_OFS     0x00050000UL
-#define ANIMBUF_OFS    0x007FFD30UL
-
-u8 (*cfb_16)[SCREEN_WIDTH * SCREEN_HEIGHT * 2];
-u32 *_bssSegmentEnd;
-char *animations_frame_buffer;
-
-static void dramBindSymbols(void *v1)
+int portBigDram(void)
 {
-    char *base = (char *)v1;
-    cfb_16 = (u8 (*)[SCREEN_WIDTH * SCREEN_HEIGHT * 2])(base + CFB16_OFS);
-    _bssSegmentEnd = (u32 *)(base + BSSEND_OFS);
-    animations_frame_buffer = base + ANIMBUF_OFS;
+    static int big = -1;
+    if (big < 0) {
+        /* GE_BIGDRAM overrides ("0" off); else the XBLA HD setting decides
+         * (xblaHdOn: Mod.XblaHd and a dump; configLoad + xblaInit run first). */
+        const char *e = getenv("GE_BIGDRAM");
+        big = (e && *e) ? (*e != '0') : xblaHdOn();
+        if (big) sysLogPrintf(LOG_INFO, "dram: big layout (%s) - heap end + vtx pool at +0x%lx (stage bank +8 MB)",
+                              (e && *e) ? "GE_BIGDRAM" : "XBLA HD", (unsigned long)PORT_DRAM_BIG_TOP);
+    }
+    return big;
 }
 
 void *dramReserve(void)
@@ -103,7 +101,7 @@ void *dramReserve(void)
     sa.bInheritHandle = FALSE;
 
     HANDLE hSec = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE,
-                                     (DWORD)(DRAM_SIZE >> 32),
+                                     (DWORD)((unsigned long long)DRAM_SIZE >> 32),
                                      (DWORD)(DRAM_SIZE & 0xFFFFFFFF), NULL);
     if (!hSec) {
         sysFatalError("dram: CreateFileMapping failed (%lu)", GetLastError());
@@ -131,15 +129,47 @@ void *dramReserve(void)
     ((volatile char *)v1)[0] = 0;
 
     CloseHandle(hSec);
-    dramBindSymbols(v1);
     return v1;
 #else
-    /* Inside the window: commit V1, then alias the KSEG0 view onto the same
-     * pages. n64memAlias proves the sharing before returning. */
-    void *v1 = n64memCommit(DRAM_V1_BASE, DRAM_SIZE);
-    n64memAlias(DRAM_V1_BASE, DRAM_K0_BASE, DRAM_SIZE);
+    /* One shared file descriptor + two MAP_SHARED mmaps = one backing store,
+     * two views. Linux can keep it fully anonymous with memfd; Darwin uses a
+     * POSIX shared-memory object and unlinks its name immediately. */
+#if defined(PLATFORM_MACOS)
+    char shmName[64];
+    snprintf(shmName, sizeof(shmName), "/ge007_dram_%ld", (long)getpid());
+    int fd = shm_open(shmName, O_RDWR | O_CREAT, 0600);
+    if (fd >= 0)
+        shm_unlink(shmName);
+#else
+    int fd = memfd_create("ge007_dram", 0);
+#endif
+    if (fd < 0) {
+        sysFatalError("dram: could not create shared backing store");
+    }
+    if (ftruncate(fd, DRAM_SIZE) != 0) {
+        sysFatalError("dram: ftruncate failed");
+    }
 
-    dramBindSymbols(v1);
+    void *v1 = mmap((void *)DRAM_V1_BASE, DRAM_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED, fd, 0);
+    if (v1 == MAP_FAILED || v1 != (void *)DRAM_V1_BASE) {
+        sysFatalError("dram: could not map DRAM at %p", (void *)DRAM_V1_BASE);
+    }
+
+    void *v2 = mmap((void *)DRAM_K0_BASE, DRAM_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED, fd, 0);
+    if (v2 == MAP_FAILED || v2 != (void *)DRAM_K0_BASE) {
+        sysFatalError("dram: could not map KSEG0 mirror at %p",
+                      (void *)DRAM_K0_BASE);
+    }
+
+    ((volatile char *)v1)[0] = 0x5A;
+    if (((volatile char *)v2)[0] != 0x5A) {
+        sysFatalError("dram: V1/V2 views do not share a backing store");
+    }
+    ((volatile char *)v1)[0] = 0;
+
+    close(fd);
     return v1;
 #endif
 }

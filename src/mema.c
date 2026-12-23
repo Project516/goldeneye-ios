@@ -1,7 +1,7 @@
-#ifdef PORT
-#include "n64mem.h"
-#endif
 #include <ultra64.h>
+#if defined(PORT)
+#include "portaddr.h" /* MACOS-ADDR-WINDOW/M2: memaAlloc returns a DRAM address */
+#endif
 #include "mema.h"
 #include "deb.h"
 
@@ -317,10 +317,10 @@ void *memaAlloc(u32 amount) {
         best->addr = 0;
     }
 
-#ifdef PORT
-    /* The pool works in window offsets: memaReset truncates the heap base
-     * into a u32 addr field. Hand callers a real pointer. */
-    return N64_TO_HOST(addr);
+#if defined(PORT)
+    /* MACOS-ADDR-WINDOW/M2: best->addr is an N64 DRAM address; hand back a live pointer.
+     * Identity at PORT_ADDR_BASE == 0. */
+    return portN64ToHost((u32)addr);
 #else
     return (void*)addr;
 #endif
@@ -386,11 +386,7 @@ found:
 
 void memaFree(void *addr, s32 size)
 {
-#ifdef PORT
-	_memaFree((u32)(uintptr_t) addr, size);
-#else
 	_memaFree((uintptr_t) addr, size);
-#endif
 }
 
 
@@ -582,7 +578,11 @@ s32 memaRealloc(s32 addr, u32 oldsize, u32 newsize)
 
     if ((oldsize > newsize))
     {
+#ifdef PORT
+        memaFree((void *)(uintptr_t)(u32)(addr + newsize), oldsize - newsize);  /* D441: zero-extend s32-held DRAM ptr */
+#else
         memaFree(addr + newsize, oldsize - newsize);
+#endif
     }
     
 	return 1;

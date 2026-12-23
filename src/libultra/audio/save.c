@@ -21,6 +21,8 @@
 #include <libaudio.h>
 #include "synthInternals.h"
 #include <os.h>
+#if defined(PLATFORM_64BIT)
+#endif
 #include "include/assert.h"
 
 Acmd *alSavePull(void *filter, s16 *outp, s32 outCount, s32 sampleOffset,

@@ -20,6 +20,10 @@
 #include "language.h"
 #include "math_atan2f.h"
 #include "matrixmath.h"
+#ifdef PORT
+#include "system.h"    /* D988: robustness guards (log absent-file degrade). */
+#include "rommod.h"    /* D988: rommodFilePresent (detect absent setup files). */
+#endif
 #include "mp_weapon.h"
 #include "ob.h"
 #include "objective.h"
@@ -30,6 +34,9 @@
 #include "stan.h"
 #include "model.h"
 #include "token.h"
+#ifdef GE_ONLINE
+#include <net/coopmode.h> /* D1072 H1/H2: netCoopSoloSetup */
+#endif
 
 /**
  * EU .bss 0x80068480
@@ -37,7 +44,9 @@
 ITEM_IDS lastmpweaponnum;
 
 // redeclare with the element count so ARRAYCOUNT works in proplvreset2
+#ifndef PORT /* PORT: pointer + g_PitemZCount, see chrobjdata.h */
 extern ItemModelFileRecord PitemZ_entries[341];
+#endif
 
 // forward declarations
 
@@ -161,7 +170,12 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
 
     arg1->damage = *(s32*)&arg1->damage / 65536.0f;
 
+#ifdef GE_ONLINE
+    /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+    if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
     if (getPlayerCount() >= 2)
+#endif
     {
         sp74 = 1;
 
@@ -556,7 +570,12 @@ void weaponAssignToHome(s32 arg0, WeaponObjRecord* weapon, s32 cmdindex)
         hastoken = 1;
         giveweapon = 1;
 
+#ifdef GE_ONLINE
+        /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+        if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
         if (getPlayerCount() >= 2)
+#endif
         {
             lastmpweaponnum = -1;
 
@@ -646,17 +665,30 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
 
     domakedefaultobj(arg0, (struct ObjectRecord*)arg1, cmdindex);
 
-    if (arg1->pad >= 0)
+#ifdef PORT
+    /* D307 (M-201): on N64, CCTVRecord's own s32 `pad` @0x80 (the LOOK-AT
+     * pad) shadows the inherited ObjectRecord s16 `pad` @0x08 (the mount pad),
+     * so `arg1->pad` here is the look-at pad. The PC struct renames the
+     * duplicate to `lookpad` (GCC rejects duplicate members), which silently
+     * re-pointed these reads at the MOUNT pad: the look vector became the
+     * lens's own offset from its mount and every camera faced backwards.
+     * Read the correctly named field (A1 class: layout/naming only; PD's
+     * setupCreateCctv uses cctv->lookatpadnum for the same step). */
+#define CCTV_LOOKPAD (arg1->lookpad)
+#else
+#define CCTV_LOOKPAD (arg1->pad)
+#endif
+    if (CCTV_LOOKPAD >= 0)
     {
         temp_a2 = (struct coord3d*)arg1->model->obj->Switches[0]->Data;
 
-        if (isNotBoundPad(arg1->pad))
+        if (isNotBoundPad(CCTV_LOOKPAD))
         {
-            sp50 = &g_CurrentSetup.pads[arg1->pad];
+            sp50 = &g_CurrentSetup.pads[CCTV_LOOKPAD];
         }
         else
         {
-            sp50 = (struct PadRecord *)&g_CurrentSetup.boundpads[getBoundPadNum(arg1->pad)];
+            sp50 = (struct PadRecord *)&g_CurrentSetup.boundpads[getBoundPadNum(CCTV_LOOKPAD)];
         }
 
         sp44.f[0] = temp_a2->f[0];
@@ -688,6 +720,40 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
         arg1->unkC8 = arg1->unkCC;
         arg1->unkC4 = atan2f(sp44.f[0] - sp50->pos.f[0], sp44.f[2] - sp50->pos.f[2]);
         arg1->timer = 0;
+
+#ifdef PORT
+        /* D307 probe: dump every input + the derived orientation so a PC run
+         * can be compared word-for-word against a ROM decode of the same
+         * record (facing-backwards CCTV report). Env-gated, load-time only. */
+        if (getenv("GE_D307")) {
+            fprintf(stderr,
+                "D307: cctv cmd=%d obj=%d pad=%d bound=%d pos=(%.6g,%.6g,%.6g) "
+                "mtx=(%.6g,%.6g,%.6g %.6g,%.6g,%.6g %.6g,%.6g,%.6g) "
+                "sw=(%.6g,%.6g,%.6g) watch=(%.6g,%.6g,%.6g) padpos=(%.6g,%.6g,%.6g) "
+                "target=(%.6g,%.6g,%.6g) C4=%.6f CC=%.6f basis=(%.6g,%.6g,%.6g %.6g,%.6g,%.6g %.6g,%.6g,%.6g)\n",
+                cmdindex, arg1->obj, arg1->pad, !isNotBoundPad(arg1->pad),
+                arg1->prop->pos.f[0], arg1->prop->pos.f[1], arg1->prop->pos.f[2],
+                arg1->mtx.m[0][0], arg1->mtx.m[0][1], arg1->mtx.m[0][2],
+                arg1->mtx.m[1][0], arg1->mtx.m[1][1], arg1->mtx.m[1][2],
+                arg1->mtx.m[2][0], arg1->mtx.m[2][1], arg1->mtx.m[2][2],
+                temp_a2->f[0], temp_a2->f[1], temp_a2->f[2],
+                sp44.f[0], sp44.f[1], sp44.f[2],
+                sp50->pos.f[0], sp50->pos.f[1], sp50->pos.f[2],
+                sp44.f[0] - sp50->pos.f[0], sp44.f[1] - sp50->pos.f[1], sp44.f[2] - sp50->pos.f[2],
+                arg1->unkC4, arg1->unkCC,
+                sp3C->m[0][0], sp3C->m[0][1], sp3C->m[0][2],
+                sp3C->m[1][0], sp3C->m[1][1], sp3C->m[1][2],
+                sp3C->m[2][0], sp3C->m[2][1], sp3C->m[2][2]);
+            if (arg1->pad == 10018) {
+                for (int d307i = 16; d307i <= 24; d307i++) {
+                    struct PadRecord *d307p = &g_CurrentSetup.boundpads[d307i];
+                    fprintf(stderr, "D307: bpad[%d] ptr=%p pos=(%.6g,%.6g,%.6g)\n",
+                            d307i, (void *)d307p,
+                            d307p->pos.f[0], d307p->pos.f[1], d307p->pos.f[2]);
+                }
+            }
+        }
+#endif
     }
 }
 
@@ -794,7 +860,12 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
         scale = monitor->extrascale * (1.0f / 256.0f);
         monitor->damage = *(s32*)&monitor->damage / M_U16_MAX_VALUE_F;
 
+#ifdef GE_ONLINE
+        /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+        if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
         if (getPlayerCount() >= 2)
+#endif
         {
             monitor->state |= PROPSTATE_RESPAWN;
         }
@@ -1235,10 +1306,19 @@ void proplvreset2(enum LEVELID stageId)
      * 
      * The last entry in the PitemZ_entries table is a terminator which is why 1 is subtracted from the loop length.
      */
+#ifdef PORT
+    /* Mod-loader M1: PitemZ_entries is a pointer under PORT (chrobjdata.h);
+     * g_PitemZCount is the row count ARRAYCOUNT gave (vanilla 341). */
+    for (pitem = PitemZ_entries; pitem < &PitemZ_entries[g_PitemZCount - 1]; pitem++)
+    {
+        pitem->header->RootNode = NULL;
+    }
+#else
     for (pitem = PitemZ_entries; pitem < &PitemZ_entries[ARRAYCOUNT(PitemZ_entries) - 1]; pitem++)
     {
         pitem->header->RootNode = NULL;
     }
+#endif
 
     if ((stageId <= (LEVELID_MAX + 1)) && setup_text_pointers[stageId])
     {
@@ -1261,35 +1341,109 @@ void proplvreset2(enum LEVELID stageId)
          * There are no slots for the mp stages in setup_text_pointers. The name is created
          * by adding "mp_" after the "U" e.g. "Ump_setuparchZ"
          */
+#ifdef GE_ONLINE
+        /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+        if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
         if (getPlayerCount() >= 2)
+#endif
         {
             strcat(strResource, "mp_"); // -> "Ump_"
         }
 
         strcat(strResource, setup_text_pointers[stageId] + 1); // Add remaining text back U[mp_] + setupxxxZ
+#ifdef GE_ONLINE
+        if (netCoopActive())
+        {
+            /* D1072 H1: log the setup file a co-op load resolved (solo 'U<setup>' expected) */
+            sysLogPrintf(LOG_NOTE, "netcoop: stage %d setup file '%s' (solo=%d)", (int)stageId, strResource, netCoopSoloSetup() ? 1 : 0);
+        }
+#endif
 
         g_ptrStageSetupFile = _fileNameLoadToBank(strResource, FILELOADMETHOD_DEFAULT, 256, MEMPOOL_STAGE);
 
         local_stage = g_ptrStageSetupFile;
+#ifdef PORT
+        /* D988: if the setup file is absent (size-0, no vanilla fallback), the
+         * setup data is empty/uninitialised and the object setup below would walk
+         * garbage (model-manager crash). Behave like the "no setup" else-branch
+         * below: NULL the setup + allocate 0 model slots, then skip the object
+         * setup. Vanilla setups are always present, so this never fires for a
+         * vanilla run. */
+        if (!rommodFilePresent(strResource))
+        {
+            sysLogPrintf(LOG_ERROR, "D988: level %d setup '%s' absent; running with no object setup", stageId, strResource);
+            g_CurrentSetup.pathwaypoints = NULL;
+            g_CurrentSetup.waypointgroups = NULL;
+            g_CurrentSetup.intro = 0;
+            g_CurrentSetup.propDefs = 0;
+            g_CurrentSetup.patrolpaths = NULL;
+            g_CurrentSetup.ailists = NULL;
+            g_CurrentSetup.pads = NULL;
+            g_CurrentSetup.boundpads = NULL;
+            g_CurrentSetup.padnames = NULL;
+            g_CurrentSetup.boundpadnames = NULL;
+            alloc_init_GUARDdata_entries(0);
+            modelmgrAllocateModelSlots(0);
+            modelmgrAllocateAnimModelSlots(0);
+            goto D988_no_setup;
+        }
+#endif
         langLoadToAddr(langGetLangBankIndexFromStagenum(stageId));
 
         /**
          * The setup file stores every internal reference as a byte offset from the start of the file,
          * so rebase them all onto the RAM copy at local_stage.
          */
-        g_CurrentSetup.pathwaypoints = (void *) ((u8 *) local_stage + (u32) local_stage->pathwaypoints);
-        g_CurrentSetup.waypointgroups = (void *) ((u8 *) local_stage + (u32) local_stage->waypointgroups);
-        g_CurrentSetup.intro = (void *) ((u8 *) local_stage + (u32) local_stage->intro);
-        g_CurrentSetup.propDefs = (void *) ((u8 *) local_stage + (u32) local_stage->propDefs);
-        g_CurrentSetup.patrolpaths = (void *) ((u8 *) local_stage + (u32) local_stage->patrolpaths);
-        g_CurrentSetup.ailists = (void *) ((u8 *) local_stage + (u32) local_stage->ailists);
-        g_CurrentSetup.pads = (void *) ((u8 *) local_stage + (u32) local_stage->pads);
-        g_CurrentSetup.boundpads = (void *) ((u8 *) local_stage + (u32) local_stage->boundpads);
+#ifdef PORT
+        g_CurrentSetup.pathwaypoints = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->pathwaypoints));
+#else
+        g_CurrentSetup.pathwaypoints = (void *) (((u32) local_stage) + ((u32) local_stage->pathwaypoints));
+#endif
+#ifdef PORT
+        g_CurrentSetup.waypointgroups = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->waypointgroups));
+#else
+        g_CurrentSetup.waypointgroups = (void *) (((u32) local_stage) + ((u32) local_stage->waypointgroups));
+#endif
+#ifdef PORT
+        g_CurrentSetup.intro = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->intro));
+#else
+        g_CurrentSetup.intro = (void *) (((u32) local_stage) + ((u32) local_stage->intro));
+#endif
+#ifdef PORT
+        g_CurrentSetup.propDefs = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->propDefs));
+#else
+        g_CurrentSetup.propDefs = (void *) (((u32) local_stage) + ((u32) local_stage->propDefs));
+#endif
+#ifdef PORT
+        g_CurrentSetup.patrolpaths = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->patrolpaths));
+#else
+        g_CurrentSetup.patrolpaths = (void *) (((u32) local_stage) + ((u32) local_stage->patrolpaths));
+#endif
+#ifdef PORT
+        g_CurrentSetup.ailists = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->ailists));
+#else
+        g_CurrentSetup.ailists = (void *) (((u32) local_stage) + ((u32) local_stage->ailists));
+#endif
+#ifdef PORT
+        g_CurrentSetup.pads = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->pads));
+#else
+        g_CurrentSetup.pads = (void *) (((u32) local_stage) + ((u32) local_stage->pads));
+#endif
+#ifdef PORT
+        g_CurrentSetup.boundpads = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->boundpads));
+#else
+        g_CurrentSetup.boundpads = (void *) (((u32) local_stage) + ((u32) local_stage->boundpads));
+#endif
 
         // Pad names and bound names are optional. An offset of 0 means absent.
         if (local_stage->padnames != 0)
         {
-            g_CurrentSetup.padnames = (void *) ((u8 *) local_stage + (u32) local_stage->padnames);
+#ifdef PORT
+            g_CurrentSetup.padnames = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->padnames));
+#else
+            g_CurrentSetup.padnames = (void *) (((u32) local_stage) + ((u32) local_stage->padnames));
+#endif
         }
         else
         {
@@ -1298,7 +1452,11 @@ void proplvreset2(enum LEVELID stageId)
 
         if (local_stage->boundpadnames != 0)
         {
-            g_CurrentSetup.boundpadnames = (void *) ((u8 *) local_stage + (u32) local_stage->boundpadnames);
+#ifdef PORT
+            g_CurrentSetup.boundpadnames = (void *) (((uintptr_t) local_stage) + ((u32) local_stage->boundpadnames));
+#else
+            g_CurrentSetup.boundpadnames = (void *) (((u32) local_stage) + ((u32) local_stage->boundpadnames));
+#endif
         }
         else
         {
@@ -1309,7 +1467,11 @@ void proplvreset2(enum LEVELID stageId)
         {
             for (i1 = 0; g_CurrentSetup.pathwaypoints[i1].padID >= 0; i1++)
             {
-                g_CurrentSetup.pathwaypoints[i1].neighbours = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.pathwaypoints[i1].neighbours);
+#ifdef PORT
+                g_CurrentSetup.pathwaypoints[i1].neighbours = (void *) (((u32) g_CurrentSetup.pathwaypoints[i1].neighbours) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.pathwaypoints[i1].neighbours = (void *) (((u32) g_CurrentSetup.pathwaypoints[i1].neighbours) + ((u32) local_stage));
+#endif
             }
         }
 
@@ -1317,8 +1479,16 @@ void proplvreset2(enum LEVELID stageId)
         {
             for (i2 = 0; g_CurrentSetup.waypointgroups[i2].neighbours; i2++)
             {
-                g_CurrentSetup.waypointgroups[i2].neighbours = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.waypointgroups[i2].neighbours);
-                g_CurrentSetup.waypointgroups[i2].waypoints = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.waypointgroups[i2].waypoints);
+#ifdef PORT
+                g_CurrentSetup.waypointgroups[i2].neighbours = (void *) (((u32) g_CurrentSetup.waypointgroups[i2].neighbours) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.waypointgroups[i2].neighbours = (void *) (((u32) g_CurrentSetup.waypointgroups[i2].neighbours) + ((u32) local_stage));
+#endif
+#ifdef PORT
+                g_CurrentSetup.waypointgroups[i2].waypoints = (void *) (((u32) g_CurrentSetup.waypointgroups[i2].waypoints) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.waypointgroups[i2].waypoints = (void *) (((u32) g_CurrentSetup.waypointgroups[i2].waypoints) + ((u32) local_stage));
+#endif
             }
         }
 
@@ -1329,7 +1499,11 @@ void proplvreset2(enum LEVELID stageId)
             {
                 for (i3 = 0; g_CurrentSetup.ailists[i3].ailist != 0; i3++)
                 {
-                    g_CurrentSetup.ailists[i3].ailist = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.ailists[i3].ailist);
+#ifdef PORT
+                    g_CurrentSetup.ailists[i3].ailist = (void *) (((u32) g_CurrentSetup.ailists[i3].ailist) + ((uintptr_t) local_stage));
+#else
+                    g_CurrentSetup.ailists[i3].ailist = (void *) (((u32) g_CurrentSetup.ailists[i3].ailist) + ((u32) local_stage));
+#endif
                 }
             }
         }
@@ -1338,7 +1512,11 @@ void proplvreset2(enum LEVELID stageId)
         {
             for (i3 = 0; g_CurrentSetup.patrolpaths[i3].waypoints != NULL; i3++)
             {
-                g_CurrentSetup.patrolpaths[i3].waypoints = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.patrolpaths[i3].waypoints);
+#ifdef PORT
+                g_CurrentSetup.patrolpaths[i3].waypoints = (void *) (((u32) g_CurrentSetup.patrolpaths[i3].waypoints) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.patrolpaths[i3].waypoints = (void *) (((u32) g_CurrentSetup.patrolpaths[i3].waypoints) + ((u32) local_stage));
+#endif
 
                 for (i5 = 0; g_CurrentSetup.patrolpaths[i3].waypoints[i5] >= 0; i5++)
                 {
@@ -1358,19 +1536,15 @@ void proplvreset2(enum LEVELID stageId)
 
             for (; pad->plink != NULL; pad++)
             {
-                pad->plink = (void *) ((u8 *) local_stage + (u32) pad->plink);
+#ifdef PORT
+                pad->plink = (void *) (((uintptr_t) local_stage) + ((u32) pad->plink));
+#else
+                pad->plink = (void *) (((u32) local_stage) + ((u32) pad->plink));
+#endif
                 pad->pos.f[0] *= roompos_1;
                 pad->pos.f[1] *= roompos_1;
                 pad->pos.f[2] *= roompos_1;
 
-#if defined(PORT) && !defined(DEBUG)
-                if (getenv("GE_D88")) {
-                    fprintf(stderr, "D88 pad idx=%d plink=%p str=%s pos=%f,%f,%f\n",
-                            (s32)(pad - g_CurrentSetup.pads), (void *)pad->plink,
-                            pad->plink ? pad->plink : "(null)",
-                            pad->pos.f[0], pad->pos.f[1], pad->pos.f[2]);
-                }
-#endif
 
 #ifdef DEBUG
                 {
@@ -1386,15 +1560,6 @@ void proplvreset2(enum LEVELID stageId)
                 }
 #else
                 init_pathtable_something(pad, pad->plink, &pad->stan);
-#endif
-#ifdef PORT
-                if (getenv("GE_D90")) {
-                    fprintf(stderr, "D90 pad idx=%d plink=%s pos=%.1f,%.1f,%.1f stan=%p%s\n",
-                            (s32)(pad - g_CurrentSetup.pads),
-                            pad->plink ? (char *)pad->plink : "(null)",
-                            pad->pos.f[0], pad->pos.f[1], pad->pos.f[2],
-                            (void *)pad->stan, pad->stan ? "" : "  <-- NULL");
-                }
 #endif
 
                 if (1);
@@ -1413,9 +1578,13 @@ void proplvreset2(enum LEVELID stageId)
                 /** Ugly matching hack. 
                 *   TODO: investigate if there's a way to get rid of this.
                 */
-                if ((((u32) local_stage) ^ 0) + ((u32)vol->plink));
+                if ((((uintptr_t) local_stage) ^ 0) + ((u32)vol->plink));
 
-                vol->plink = (void *) ((u8 *) local_stage + (u32) vol->plink);
+#ifdef PORT
+                vol->plink = (void *) (((uintptr_t) local_stage) + ((u32)vol->plink));
+#else
+                vol->plink = (void *) (((u32) local_stage) + ((u32)vol->plink));
+#endif
                 vol->pos.f[0] *= roompos_2;
                 vol->pos.f[1] *= roompos_2;
                 vol->pos.f[2] *= roompos_2;
@@ -1450,7 +1619,11 @@ void proplvreset2(enum LEVELID stageId)
         {
             for (i1 = 0; g_CurrentSetup.padnames[i1].p; i1++)
             {
-                g_CurrentSetup.padnames[i1].p = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.padnames[i1].p);
+#ifdef PORT
+                g_CurrentSetup.padnames[i1].p = (void *) (((u32) g_CurrentSetup.padnames[i1].p) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.padnames[i1].p = (void *) (((u32) g_CurrentSetup.padnames[i1].p) + ((u32) local_stage));
+#endif
             }
         }
 
@@ -1461,7 +1634,11 @@ void proplvreset2(enum LEVELID stageId)
 
             for (i1 = 0; g_CurrentSetup.boundpadnames[i1].p; i1++)
             {
-                g_CurrentSetup.boundpadnames[i1].p = (void *) ((u8 *) local_stage + (u32) g_CurrentSetup.boundpadnames[i1].p);
+#ifdef PORT
+                g_CurrentSetup.boundpadnames[i1].p = (void *) (((u32) g_CurrentSetup.boundpadnames[i1].p) + ((uintptr_t) local_stage));
+#else
+                g_CurrentSetup.boundpadnames[i1].p = (void *) (((u32) g_CurrentSetup.boundpadnames[i1].p) + ((u32) local_stage));
+#endif
             }
         }
 
@@ -1529,7 +1706,12 @@ void proplvreset2(enum LEVELID stageId)
              * - don't load on 4 players
              * - don't load in multiplayer
              */
+#ifdef GE_ONLINE
+            /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+            if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
             if (getPlayerCount() >= 2)
+#endif
             {
                 flags |= 1 << (getPlayerCount() + 20);
             }
@@ -1686,7 +1868,12 @@ void proplvreset2(enum LEVELID stageId)
                         s32 ammoqty = 1;
                         s32 i9;
 
+#ifdef GE_ONLINE
+                        /* D1072 H1/H2: a co-op load of a solo stage takes the retail 1P setup arm */
+                        if (getPlayerCount() >= 2 && !netCoopSoloSetup())
+#else
                         if (getPlayerCount() >= 2)
+#endif
                         {
                             struct s_mp_weapon_set *mpweapon = &getPtrMPWeaponSetData()[lastmpweaponnum];
                             
@@ -2051,5 +2238,8 @@ void proplvreset2(enum LEVELID stageId)
         modelmgrAllocateAnimModelSlots(0);
     }
 
+#ifdef PORT
+    D988_no_setup:
+#endif
     alloc_false_GUARDdata_to_exec_global_action();
 }

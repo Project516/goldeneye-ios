@@ -10,32 +10,79 @@
  * Also ports src/game/chrObjRandom.s: the character-AI PRNG (chroid.c),
  * which runs the identical transform on its own seed variable.
  *
- * The assembly operates on the low 32 bits of the seed (the high 32 bits are
- * never read), but the seed is stored as a full u64. We mirror each
- * instruction with explicit masks to guarantee bit-exactness. The initial
- * seed is the two .words in random.s: 0xAB8D9F77 (hi) / 0x81280783 (lo).
+ * The seed is stored as a full u64 and the transform genuinely operates on
+ * all 64 bits of the register (see the dsll32/dsrl32 note below) — the
+ * stored seed is NOT truncated to 32 bits between calls, matching what the
+ * real `sd $a0, g_randomSeed` in random.s stores. The initial seed is the
+ * two .words in random.s: 0xAB8D9F77 (hi) / 0x81280783 (lo). Only the low
+ * 32 bits are ever returned to callers (`dsll32 $v0,$a0,0; dsra32
+ * $v0,$v0,0` sign-extends the low half into $v0, of which callers only use
+ * the u32 truncation).
+ *
+ * D284 (M-140): the original port of this file had dsll32/dsrl32 backwards
+ * — it shifted by the literal immediate `n` and masked to 32 bits, i.e. it
+ * modelled them as 32-bit shift instructions. Real MIPS64 dsll32/dsrl32 are
+ * "shift by n+32", operating on the FULL 64-bit register with no masking:
+ * they exist specifically to encode a 32..63 shift amount in a 5-bit field.
+ * The bug was bit-exact-but-wrong: every generated value differed from the
+ * real N64 stream from the very first draw, silently desyncing loot RNG, AI
+ * variance, and replay determinism in every release to date. Verified two
+ * independent ways (a forked review agent's numeric trace, and a hand trace
+ * of random.s against this file, both in the M-138 review session).
  */
 
 #include <ultra64.h>
+#include <stdlib.h>
 #include <random.h>
 
 u64 g_randomSeed = 0xAB8D9F7781280783ULL;
 
 /*
  * MIPS64 shift helpers, matching the .s instructions exactly:
- *   dsll32 rd,rs,n  ->  (rs << n) & 0xFFFFFFFF   (low 32 bits kept, hi zeroed)
- *   dsrl32 rd,rs,n  ->  (rs >> n) & 0xFFFFFFFF   (low 32 bits kept, hi zeroed)
- * Plain `<<`/`>>` on u64 match dsll/dsrl (full 64-bit shifts).
+ *   dsll32 rd,rs,n  ->  (rs << (n+32))   (full 64-bit register, no masking)
+ *   dsrl32 rd,rs,n  ->  (rs >> (n+32))   (full 64-bit register, unsigned)
+ * Plain `<<`/`>>` on u64 match dsll/dsrl (full 64-bit shifts, shift amount
+ * used as-is, 0-31).
  */
-static inline u64 dsll32(u64 x, int n) { return (x << n) & 0xFFFFFFFFULL; }
-static inline u64 dsrl32(u64 x, int n) { return (x >> n) & 0xFFFFFFFFULL; }
+static inline u64 dsll32(u64 x, int n) { return x << (n + 32); }
+static inline u64 dsrl32(u64 x, int n) { return x >> (n + 32); }
 
 /*
  * Advance the global seed and return the new low 32 bits.
  * Mirrors randomGetNext in random.s line-by-line.
  */
+/* D318R: env-gated draw logger (GE_D318R=1). Logs the first N draws with
+ * tick + caller return address to identify which call sites consume the
+ * gameplay PRNG and whether their per-run counts are stable. Diagnostic
+ * only; inert without the env var. */
+#ifdef PORT
+#include <PR/os.h>
+extern s32 g_GlobalTimer;
+static void randomDrawLog(void)
+{
+    static int  s_on  = -1;
+    static u32  s_n   = 0;
+    const u32   MAXN  = 4000;
+
+    if (s_on < 0)
+    {
+        const char *e = getenv("GE_D318R");
+        s_on = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (s_on && s_n < MAXN)
+    {
+        osSyncPrintf("D318R: n=%u t=%d ra=%p\n",
+                     s_n, (int)g_GlobalTimer, __builtin_return_address(0));
+        s_n++;
+    }
+}
+#endif /* PORT */
+
 u32 randomGetNext(void)
 {
+#ifdef PORT
+    randomDrawLog();
+#endif
     u64 a0 = g_randomSeed;
     u64 a1, a2;
 
@@ -56,9 +103,51 @@ u32 randomGetNext(void)
 }
 
 /* Set the seed (the .s adds 1 before storing). */
+/* Manual hex parse (u64-safe): MinGW's strtoull returns the sign-extended low
+ * 32 bits for values above LLONG_MAX. Stops at first non-hex char. */
+static u64 randomParseHex(const char *s)
+{
+    u64 v = 0;
+
+    while (*s)
+    {
+        char c = *s++;
+
+        v <<= 4;
+        if (c >= '0' && c <= '9')      { v |= (u64)(c - '0'); }
+        else if (c >= 'a' && c <= 'f') { v |= (u64)(c - 'a' + 10); }
+        else if (c >= 'A' && c <= 'F') { v |= (u64)(c - 'A' + 10); }
+        else                           { break; }
+    }
+    return v;
+}
+
 void randomSetSeed(u32 seed)
 {
+#ifdef PORT
+    /* GE_RSEED=<hex64>: test-only boot-seed override. boss.c seeds the PRNG
+     * from osGetCount() (wall-clock on PC; RSP timer on N64), so the boot
+     * seed differs every run -- with or without GE_DETERM, because the
+     * virtual clock's pre-task advance count is still real-time dependent.
+     * This pins it for determinism tests (E1) and N64 parity tests (E-B). */
+    {
+        const char *e = getenv("GE_RSEED");
+
+        if (e && e[0])
+        {
+            g_randomSeed = randomParseHex(e);
+            osSyncPrintf("D318R: SETSEED OVERRIDDEN by GE_RSEED -> %016llx\n",
+                         (unsigned long long)g_randomSeed);
+            return;
+        }
+    }
+#endif
     g_randomSeed = (u64)seed + 1;   /* daddiu $a0,$a0,1; sd $a0, g_randomSeed */
+#ifdef PORT
+    if (getenv("GE_D318R") != NULL)
+        osSyncPrintf("D318R: SETSEED arg=%08x -> %016llx\n",
+                     seed, (unsigned long long)g_randomSeed);
+#endif
 }
 
 /*

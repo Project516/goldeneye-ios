@@ -613,12 +613,6 @@ s16 *g_sndSfxSlotVolume;
  */
 u16 *g_sndSfxSlotNaturalVolume;
 
-#ifdef PORT
-#include "n64mem.h"
-#else
-#define CART_HOSTPTR(type, sym) ((type)&(sym))
-#endif
-
 extern u32 _sfxtblSegmentRomStart;
 extern u32 _sfxctlSegmentRomStart;
 extern u32 _instrumentstblSegmentRomStart;
@@ -697,7 +691,7 @@ void musicSeqPlayerInit(void)
         // re-laid-out size, copy only the ROM bytes, then convert.
         {
             u32 romSize = size;
-            size = romdataAudioBankPcSize(CART_HOSTPTR(const u8 *, _sfxctlSegmentRomStart), size);
+            size = romdataAudioBankPcSize((const u8 *)&_sfxctlSegmentRomStart, size);
             sfxBank = alHeapAlloc(&g_musicHeap, 1, size);
             romCopy(sfxBank, &_sfxctlSegmentRomStart, romSize);
             romdataFixupAudioBank(sfxBank, romSize, size);
@@ -706,7 +700,7 @@ void musicSeqPlayerInit(void)
         sfxBank = alHeapAlloc(&g_musicHeap, 1, size);
         romCopy(sfxBank, &_sfxctlSegmentRomStart, size);
 #endif
-        alBnkfNew(sfxBank, CART_HOSTPTR(u8 *, _sfxtblSegmentRomStart));
+        alBnkfNew(sfxBank, (u8 *)&_sfxtblSegmentRomStart);
         g_musicSfxBufferPtr = sfxBank->bankArray[0];
     }
 
@@ -718,7 +712,7 @@ void musicSeqPlayerInit(void)
         // D37: as above.
         {
             u32 romSize = size;
-            size = romdataAudioBankPcSize(CART_HOSTPTR(const u8 *, _instrumentsctlSegmentRomStart), size);
+            size = romdataAudioBankPcSize((const u8 *)&_instrumentsctlSegmentRomStart, size);
             instrumentBank = alHeapAlloc(&g_musicHeap, 1, size);
             romCopy(instrumentBank, &_instrumentsctlSegmentRomStart, romSize);
             romdataFixupAudioBank(instrumentBank, romSize, size);
@@ -727,7 +721,7 @@ void musicSeqPlayerInit(void)
         instrumentBank = alHeapAlloc(&g_musicHeap, 1, size);
         romCopy(instrumentBank, &_instrumentsctlSegmentRomStart, size);
 #endif
-        alBnkfNew(instrumentBank, CART_HOSTPTR(u8 *, _instrumentstblSegmentRomStart));
+        alBnkfNew(instrumentBank, (u8 *)&_instrumentstblSegmentRomStart);
         g_musicInstrumentBufferPtr = instrumentBank->bankArray[0];
     }
 
@@ -883,9 +877,7 @@ void musicTrack1Play(s32 track)
     trackSizeBytes = ALIGN16_a(g_musicTrackCompressedLength[g_musicXTrack1CurrentTrackNum]);
     thing.seqData = g_musicXTrack1SeqData;
 #ifdef PORT
-    /* seqData is a real alHeapAlloc pointer; (s32) drops its high half. The
-     * arithmetic is a plain byte offset, so keep it on the pointer. */
-    temp_a0 = (u8 *)thing.seqData + (t3 - trackSizeBytes);
+    temp_a0 = (u8*)((t3 + (uintptr_t)thing.seqData) - trackSizeBytes);
 #else
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 #endif
@@ -1083,9 +1075,7 @@ void musicTrack2Play(s32 track)
     trackSizeBytes = ALIGN16_a(g_musicTrackCompressedLength[g_musicXTrack2CurrentTrackNum]);
     thing.seqData = g_musicXTrack2SeqData;
 #ifdef PORT
-    /* seqData is a real alHeapAlloc pointer; (s32) drops its high half. The
-     * arithmetic is a plain byte offset, so keep it on the pointer. */
-    temp_a0 = (u8 *)thing.seqData + (t3 - trackSizeBytes);
+    temp_a0 = (u8*)((t3 + (uintptr_t)thing.seqData) - trackSizeBytes);
 #else
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 #endif
@@ -1282,9 +1272,7 @@ void musicTrack3Play(s32 track)
     trackSizeBytes = ALIGN16_a(g_musicTrackCompressedLength[g_musicXTrack3CurrentTrackNum]);
     thing.seqData = g_musicXTrack3SeqData;
 #ifdef PORT
-    /* seqData is a real alHeapAlloc pointer; (s32) drops its high half. The
-     * arithmetic is a plain byte offset, so keep it on the pointer. */
-    temp_a0 = (u8 *)thing.seqData + (t3 - trackSizeBytes);
+    temp_a0 = (u8*)((t3 + (uintptr_t)thing.seqData) - trackSizeBytes);
 #else
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 #endif

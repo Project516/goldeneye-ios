@@ -1,10 +1,12 @@
 #include <ultra64.h>
+#if defined(PORT)
+#include "portaddr.h"
+#else
+#define PORT_N64PTR(T, x) ((T *)(x))
+#endif
 #ifdef PORT
 #include <stdio.h>
 #include <stdlib.h>
-#endif
-#ifdef PORT
-#include "n64mem.h"
 #endif
 #include <math.h>
 #include <bondtypes.h>
@@ -51,6 +53,17 @@
 #include "stan.h"
 #include "stanintersection.h"
 #include "textrelated.h"
+#ifdef PORT
+#include "envflag.h"   /* cached getenv for hot-path probes */
+#ifdef PORT
+#include "hudaspect.h"   /* D335 HUD alignment under native widescreen */
+#endif
+#endif
+
+#ifdef GE_ONLINE
+#include <net/netplay.h> /* D1063: respawn ucmd + role helpers */
+#include <net/coopmode.h> /* D1087: netCoopSoloSetup() for the watch/gadget menu gate */
+#endif
 
 #ifdef VERSION_EU
 
@@ -90,11 +103,27 @@
 
 
 #if defined(VERSION_US)
+    /* MACOS-ADDR-WINDOW/M2: the font-table globals are s32 holding truncated pointers
+     * (D88 class); re-base on use. Identity at PORT_ADDR_BASE == 0. */
+#if defined(PORT)
+    #define BONDVIEW_2ND_FONTTABLE(_param) PORT_N64PTR(void, copy_2ndfonttable)
+    #define BONDVIEW_1ST_FONTTABLE(_param) PORT_N64PTR(void, copy_1stfonttable)
+#else
     #define BONDVIEW_2ND_FONTTABLE(_param) copy_2ndfonttable
     #define BONDVIEW_1ST_FONTTABLE(_param) copy_1stfonttable
+#endif
 #elif defined(VERSION_JP) || defined(VERSION_EU)
+#if defined(PORT)
+    /* D1238: the EU/JP per-message font tables are the same s32 truncated pointers
+     * as the US globals above (D88 class) and need the same re-base on use; without
+     * it arm64 macOS dereferenced a raw 0x70xxxxxx address in hudmsgBottomRender.
+     * Identity at PORT_ADDR_BASE == 0 (Windows, Linux). ABI/layout only (rule 2). */
+    #define BONDVIEW_2ND_FONTTABLE(_param) PORT_N64PTR(void, dword_CODE_bss_jp80079CEC[_param])
+    #define BONDVIEW_1ST_FONTTABLE(_param) PORT_N64PTR(void, dword_CODE_bss_jp80079Cd8[_param])
+#else
     #define BONDVIEW_2ND_FONTTABLE(_param) dword_CODE_bss_jp80079CEC[_param]
     #define BONDVIEW_1ST_FONTTABLE(_param) dword_CODE_bss_jp80079Cd8[_param]
+#endif
 #endif
 
 
@@ -338,6 +367,19 @@ f32 g_MpSwirlDistance;
 
 #define ALIGN64_V3(val) (((val) | 0x3f) ^ 0x3f)
 
+#ifdef PORT
+/* D243 M-187/M-190: the scripted-camera-mode test, used by model.c's
+ * playspeed/endframe clamps and by port/src/input.c's hipDirectCompute()
+ * gate (the same "is the game in a scripted/no-control camera state"
+ * test; see M-190 in findings.md). */
+int gameScriptedCameraActive(void)
+{
+    return (g_CameraMode == CAMERAMODE_POSEND) || (g_CameraMode == CAMERAMODE_INTRO) ||
+           (g_CameraMode == CAMERAMODE_SWIRL) || (g_CameraMode == CAMERAMODE_FADESWIRL);
+}
+
+#endif
+
 void solo_char_load(void)
 {
     f32                         yaw;
@@ -508,6 +550,13 @@ void solo_char_load(void)
             bodyheader  = get_ptr_itemheader_in_hand(GUNRIGHT);
             *bodyheader = *c_item_entries[body].header;
             load_object_fill_header(bodyheader, (u8 *)c_item_entries[body].filename, weaponbuf0, size0, &pool);
+#ifdef PORT
+            {   /* D1003 (XBLA HD characters, pre-approved inert hook): the intro's
+                 * Bond is a copy of the body's header in the hand's slot */
+                extern void xblaChrNoteCopy(const void *copy, const void *orig);
+                xblaChrNoteCopy(bodyheader, c_item_entries[body].header);
+            }
+#endif
             cursor = get_pc_buffer_remaining_value((u8 *)c_item_entries[body].filename);
 
             do
@@ -520,9 +569,44 @@ void solo_char_load(void)
                 if(1);
 
                 load_object_fill_header(headheader, (u8 *)c_item_entries[head].filename, weaponbuf0 + cursor, size0 - cursor, &pool);
+#ifdef PORT
+                {   /* D1003: and his head a copy of the head's */
+                    extern void xblaChrNoteCopy(const void *copy, const void *orig);
+                    xblaChrNoteCopy(headheader, c_item_entries[head].header);
+                }
+#endif
                 cursor = ALIGN64_V3(get_pc_buffer_remaining_value((u8 *)c_item_entries[head].filename) + cursor + 0x3f);
                 model  = (Model *)(weaponbuf0 + cursor);
+#ifdef PORT
+                /* D243 M-188: root cause of the Bond cutscene/positioning
+                 * family. The literal 0xfb below is 0xbc+0x3f -- the exact
+                 * same "sizeof(X) + 0x3f, then ALIGN64_V3" idiom used one
+                 * line up for ModelFileHeader (line 591), just pre-computed
+                 * as a constant for N64's 32-bit sizeof(Model) (0xbc = 188
+                 * bytes). On PC, widened pointer fields (attachedto,
+                 * attachedto_objinst, anim, anim2, plus alignment padding)
+                 * grow sizeof(Model) to 232 (0xe8) bytes -- confirmed by a
+                 * standalone compile with the real build flags, see
+                 * scratch/sizeof_model.c. The stale 0xfb under-reserves by
+                 * ~40 bytes, so `animdata` below gets placed INSIDE the
+                 * tail of the just-allocated Model struct instead of after
+                 * it -- corrupting exactly playspeed/animrate/unkac/unkb0/
+                 * unkb4 (this Model's own last ~5 fields) with whatever
+                 * animInit() and the animation-node data first write there.
+                 * This is a live match for the D243 investigation's own
+                 * captured symptom (findings.md D243 M-187/M-188): a freshly
+                 * created third-person body Model's playspeed/animrate read
+                 * back as this exact chr's own prop->pos.y/pos.z the moment
+                 * modelSetAnimPlaySpeed first touches it. Fix: use the real
+                 * sizeof(Model) instead of the stale 32-bit-derived literal,
+                 * completing the same idiom the surrounding code already
+                 * uses -- ABI/layout-only, no logic change, no game-code
+                 * behavior difference on N64 (this branch didn't exist
+                 * there). */
+                cursor = ALIGN64_V3(cursor + sizeof(Model) + 0x3f);
+#else
                 cursor = ALIGN64_V3(cursor + 0xfb);
+#endif
                 modelCalculateRwDataLen(bodyheader);
                 modelCalculateRwDataLen(headheader);
 
@@ -589,6 +673,12 @@ void solo_char_load(void)
                 pitemheader  = get_ptr_itemheader_in_hand(GUNLEFT);
                 *pitemheader = *PitemZ_entries[prop].header;
                 load_object_fill_header(pitemheader, (u8 *)PitemZ_entries[prop].filename, weaponbuf0 + cursor, size0 - cursor, &pool);
+#ifdef PORT
+                {   /* D1003: the intro's held gun, a copy of the prop's header */
+                    extern void xblaChrNoteCopy(const void *copy, const void *orig);
+                    xblaChrNoteCopy(pitemheader, PitemZ_entries[prop].header);
+                }
+#endif
                 get_pc_buffer_remaining_value((u8 *)PitemZ_entries[prop].filename);
                 modelCalculateRwDataLen(pitemheader);
             }
@@ -598,17 +688,7 @@ void solo_char_load(void)
                 pitemheader = NULL;
             }
 
-#ifdef PORT
-            /* D197: helddst is `(s32)weaponbuf0 + cursor`, so it holds the N64
-             * address of a slot in the weapon buffer. Zero means "none" and
-             * the callee tests for it, so keep that distinct from the window
-             * base. */
-            something_with_generating_object(self, prop, item, 0,
-                (WeaponObjRecord *)N64_TO_HOST_OR_NULL(helddst),
-                (ItemModelFileRecord *)pitemheader);
-#else
-            something_with_generating_object(self, prop, item, 0, (WeaponObjRecord *)helddst, (ItemModelFileRecord *)pitemheader);
-#endif
+            something_with_generating_object(self, prop, item, 0, PORT_N64PTR(WeaponObjRecord, helddst), (ItemModelFileRecord *)pitemheader);
         }
 
         chrlvMergeKneelToStand(self, 0.0f);
@@ -857,7 +937,11 @@ void bondviewSetCameraMode(s32 arg0)
             solo_char_load();
 
             // HACK: ptr_animation_table->data regalloc is backwards
-            sp38 = ANIMREC(stage_intro_anim_table[g_IntroAnimationIndex].anonymous_0);
+#ifdef PORT
+            sp38 = (struct ModelAnimation *)((s32)stage_intro_anim_table[g_IntroAnimationIndex].anonymous_0 + (uintptr_t)&ptr_animation_table->data);
+#else
+            sp38 = (struct ModelAnimation *)((s32)stage_intro_anim_table[g_IntroAnimationIndex].anonymous_0 + (s32)&ptr_animation_table->data);
+#endif
             sp78 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_2;
             ftemp_1 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_1;
             ftemp_3 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_3;
@@ -1017,6 +1101,14 @@ void bondviewSetCameraMode(s32 arg0)
         {
             // pickDeathCameraAngles has returned 0. This happens when no possible angles were found
             // to place the camera at the requested distance or when the three death replays are finished.
+#if defined(PORT)
+            /* D1210: Game.EndlessDeathCam (007 Plus Endless Death Cam, Plus
+             * bondview2.c:1320-1328) -- keep the last camera and let the replay
+             * cycle start again instead of the finite/failure exit; the button
+             * exit (camera_mode == FADESWIRL) still ends it. */
+            extern s32 portEndlessDeathCam;
+            if (!(portEndlessDeathCam && getPlayerCount() == 1 && camera_mode != CAMERAMODE_FADESWIRL))
+#endif
             bossRunTitleStage();
         }
     }
@@ -1083,11 +1175,29 @@ void bondviewAdvanceCameraMode(void)
             }
             else if (mode == CAMERAMODE_DEATH_CAM_MP)
             {
+#if defined(PORT)
+                /* D1210: Game.EndlessDeathCam (Plus bondview2.c:1427-1442) --
+                 * loop the replay. camera_mode 0 is also the one-shot death-music
+                 * gate, so step it once and hold it; FADESWIRL (the button exit)
+                 * is never intercepted. */
+                extern s32 portEndlessDeathCam;
+                if (portEndlessDeathCam && getPlayerCount() == 1 && camera_mode != CAMERAMODE_FADESWIRL)
+                {
+                    if (camera_mode == CAMERAMODE_NONE)
+                    {
+                        camera_mode = CAMERAMODE_INTRO;
+                    }
+                    bondviewSetCameraMode(CAMERAMODE_DEATH_CAM_SP);
+                }
+                else
+#endif
+                {
                 camera_mode++;
 
                 if (camera_mode < CAMERAMODE_SWIRL)
                 {
                     bondviewSetCameraMode(CAMERAMODE_DEATH_CAM_SP);
+                }
                 }
             }
         }
@@ -1102,7 +1212,15 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
 {
     struct SetupIntroSwirl *base;
     struct SetupIntroSwirl *loopbase;
+#if defined(PORT)
+    /* MACOS-ADDR-WINDOW: written pointbuf[0..11] via `&pointbuf[i*3]` then dst[3..5]
+     * (i = -1..2), but declared [10] -- a 2-float stack overrun that on arm64
+     * corrupts the saved frame pointer (Fp=0x374d56eac1a00000 at the fault).
+     * N64/MinGW absorb it; give it room on the port. */
+    f32 pointbuf[12];
+#else
     f32 pointbuf[10];
+#endif
     struct SetupIntroSwirl *swirl;
     f32 frac;
     f32 *dst;
@@ -1194,11 +1312,7 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
         lookat->z = g_CurrentPlayer->field_3CC;
 
 #ifdef PORT
-        /* D197: `base` was reused as a byte offset three lines up
-         * (`base = (void *)(index << 5)`), so this is g_IntroSwirl advanced by
-         * that offset. Truncating the real pointer to add it loses the top
-         * half. */
-        swirl = PORT_PTRADD(void *, g_IntroSwirl, (u32)(uintptr_t)base);
+        swirl = (void *)(((uintptr_t) g_IntroSwirl) + (uintptr_t) base);
 #else
         swirl = (void *)(((u32) g_IntroSwirl) + (u32) base);
 #endif
@@ -1255,13 +1369,13 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
 #if defined(VERSION_US)
                 setFontTables(ptrFontZurichBoldChars, ptrFontZurichBold);
 #ifdef PORT
-                hudmsgBottomShow((char *)N64_TO_HOST_OR_NULL(ptr_random06cam_entry->lang1c.lang_ptr));
+                hudmsgBottomShow(PORT_N64PTR(char, ptr_random06cam_entry->lang1c.lang_ptr));
 #else
                 hudmsgBottomShow(ptr_random06cam_entry->lang1c.lang_ptr);
 #endif
 #else
 #ifdef PORT
-                hudmsgBottomShow((char *)N64_TO_HOST_OR_NULL(ptr_random06cam_entry->lang1c.lang_ptr), ptrFontZurichBoldChars, ptrFontZurichBold);
+                hudmsgBottomShow(PORT_N64PTR(char, ptr_random06cam_entry->lang1c.lang_ptr), ptrFontZurichBoldChars, ptrFontZurichBold);
 #else
                 hudmsgBottomShow(ptr_random06cam_entry->lang1c.lang_ptr, ptrFontZurichBoldChars, ptrFontZurichBold);
 #endif
@@ -1274,13 +1388,13 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 {
 #if defined(VERSION_US)
 #ifdef PORT
-                    hudmsgBottomShow((char *)N64_TO_HOST_OR_NULL(ptr_random06cam_entry->lang20.lang_ptr));
+                    hudmsgBottomShow(PORT_N64PTR(char, ptr_random06cam_entry->lang20.lang_ptr));
 #else
                     hudmsgBottomShow(ptr_random06cam_entry->lang20.lang_ptr);
 #endif
 #else
 #ifdef PORT
-                    hudmsgBottomShow((char *)N64_TO_HOST_OR_NULL(ptr_random06cam_entry->lang20.lang_ptr), ptrFontZurichBoldChars, ptrFontZurichBold);
+                    hudmsgBottomShow(PORT_N64PTR(char, ptr_random06cam_entry->lang20.lang_ptr), ptrFontZurichBoldChars, ptrFontZurichBold);
 #else
                     hudmsgBottomShow(ptr_random06cam_entry->lang20.lang_ptr, ptrFontZurichBoldChars, ptrFontZurichBold);
 #endif
@@ -1505,10 +1619,21 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 g_CameraAfterCinema = CAMERAMODE_INTRO;
             }
 
+#if defined(PORT)
+            /* D1210: Game.EndlessDeathCam (Plus bondview2.c:1841-1846) -- any
+             * newly pressed button leaves the endless replay at once. */
+            extern s32 portEndlessDeathCam;
+            if ((portEndlessDeathCam && getPlayerCount() == 1 && g_CurrentPlayer->bonddead && (buttons & ~oldbuttons))
+                || ((buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON))
+                && (g_CurrentPlayer->bonddead)
+                && (g_CurrentPlayer->redbloodfinished)
+                && (g_CurrentPlayer->deathanimfinished)))
+#else
             if ((buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON))
                 && (g_CurrentPlayer->bonddead)
                 && (g_CurrentPlayer->redbloodfinished)
                 && (g_CurrentPlayer->deathanimfinished))
+#endif
             {
                 g_CameraAfterCinema = CAMERAMODE_INTRO;
                 camera_mode = CAMERAMODE_FADESWIRL;
@@ -1523,10 +1648,20 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 g_CameraAfterCinema = CAMERAMODE_INTRO;
             }
 
+#if defined(PORT)
+            /* D1210: Game.EndlessDeathCam -- as above (Plus bondview2.c:1866-1871). */
+            extern s32 portEndlessDeathCam;
+            if ((portEndlessDeathCam && getPlayerCount() == 1 && g_CurrentPlayer->bonddead && (buttons & ~oldbuttons))
+                || ((buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON))
+                && (g_CurrentPlayer->bonddead)
+                && (g_CurrentPlayer->redbloodfinished)
+                && (g_CurrentPlayer->deathanimfinished)))
+#else
             if ((buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON))
                 && (g_CurrentPlayer->bonddead)
                 && (g_CurrentPlayer->redbloodfinished)
                 && (g_CurrentPlayer->deathanimfinished))
+#endif
             {
                 camera_mode = CAMERAMODE_FADESWIRL;
             }
@@ -1573,6 +1708,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             arg6->f[1] = g_CameraLookAtBondPad->pos.f[1];
             arg6->f[2] = g_CameraLookAtBondPad->pos.f[2];
 
+
             return;
         }
 
@@ -1611,6 +1747,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 pos2->f[2] = pos->f[2] - (cosf(gBondViewCutscene->verta) * cosf(gBondViewCutscene->theta));
             }
 
+
             return;
         }
 
@@ -1636,6 +1773,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
         pos->f[0] = setupPad->pos.f[0] + (sinf(flt_CODE_bss_80079A00) * flt_CODE_bss_80079A08) + cosf(flt_CODE_bss_80079A00) * 0.0f;
         pos->f[1] = setupPad->pos.f[1] + flt_CODE_bss_80079A10 + flt_CODE_bss_80079A0C;
         pos->f[2] = setupPad->pos.f[2] + (cosf(flt_CODE_bss_80079A00) * flt_CODE_bss_80079A08) + sinf(flt_CODE_bss_80079A00) * 0.0f;
+
 
         flt_CODE_bss_80079A00 += flt_CODE_bss_80079A04 * g_GlobalTimerDelta;
 
@@ -2163,18 +2301,6 @@ s32 bondviewTryMoveToStan(struct coord3d *arg0, StandTile **stan)
     {
         sp90 = g_CurrentPlayer->field_488.current_tile_ptr;
 
-#ifdef PORT
-        if (sp90 == NULL && getenv("GE_D90")) {
-            static int d90n = 0;
-            if (d90n++ < 8)
-                fprintf(stderr, "D90 bondviewTryMoveToStan: current_tile_ptr NULL "
-                        "(prop=%p prop->stan=%p ctp4p=%p pos=%.1f,%.1f,%.1f)\n",
-                        (void *)g_CurrentPlayer->prop,
-                        (void *)(g_CurrentPlayer->prop ? g_CurrentPlayer->prop->stan : NULL),
-                        (void *)g_CurrentPlayer->field_488.current_tile_ptr_for_portals,
-                        arg0->f[0], arg0->f[1], arg0->f[2]);
-        }
-#endif
 
         if (obj_collision_flag)
         {
@@ -4255,6 +4381,30 @@ Gfx *currentPlayerDrawFade(Gfx *gdl)
 }
 
 void currentPlayerSetFadeColour(s32 r, s32 g, s32 b, f32 frac) {
+#if defined(PORT)
+    /* D232: Game.NoHitFlash — the community "no damage flash" toggle.
+     * Every fade in the game routes through this function, and the ONLY
+     * non-black ones are the two damage paths (the per-frame g_DamageTypes
+     * envelope in bondviewPlayerTickDamageAndHealth above — white 0xFF
+     * with an alpha envelope scaled by remaining health — and the red
+     * 150,0,0 overlay once the death blood finishes) — every other caller
+     * passes (0,0,0). User playtest (M-105 cont.) caught that zeroing just
+     * the RGB isn't enough: `frac` is the overlay's alpha/opacity, so a
+     * zeroed-RGB-but-nonzero-frac call still draws a fully opaque BLACK
+     * flash at the same envelope as the original white one -- same visual
+     * intrusion, different colour. Zero frac too so the overlay doesn't
+     * draw at all. Leaves all blackouts, the colour screen and the death
+     * fade's *own* frac-driven timing untouched (their frac is unaffected
+     * since they only ever pass (0,0,0) here). Default 0 = original
+     * behaviour. */
+    extern s32 portNoHitFlash;
+    if (portNoHitFlash && (r != 0 || g != 0 || b != 0)) {
+        r = 0;
+        g = 0;
+        b = 0;
+        frac = 0.0f;
+    }
+#endif
     g_CurrentPlayer->colourscreenred = r;
     g_CurrentPlayer->colourscreengreen = g;
     g_CurrentPlayer->colourscreenblue = b;
@@ -4382,7 +4532,11 @@ void bondviewMoveAnimationTick(f32 speed, f32 speedforwards, f32 speedsideways)
             // HACK: ptr_animation_table dereference addition is backwards.
             // this should be:
             // ptr_animation_table->data[g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)]]
+#ifdef PORT
+            bheadStartDeathAnimation((struct ModelAnimation *) ((s32)g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)] + (uintptr_t)&ptr_animation_table->data[0]), randomGetNext() & 1, 0.0f, 1.0f);
+#else
             bheadStartDeathAnimation((struct ModelAnimation *) ((s32)g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)] + (s32)&ptr_animation_table->data[0]), randomGetNext() & 1, 0.0f, 1.0f);
+#endif
             g_CurrentPlayer->startnewbonddie = FALSE;
         }
 
@@ -4914,7 +5068,16 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5
                 && g_CurrentPlayer->open_close_solo_watch_menu)
         )
-        && (getPlayerCount() == 1))
+        && (getPlayerCount() == 1
+#ifdef GE_ONLINE
+            || netCoopSoloSetup() /* D1087: co-op campaign (2P sim, one seat rendered per
+                                    * process) needs the watch/gadget menu to switch
+                                    * gadgets/weapons; the N64 gate is single-player-only
+                                    * (2P was gun-battle). bondviewInitPauseTransition is a
+                                    * per-player camera transition, so opening the watch does
+                                    * not freeze the networked sim or the peer. */
+#endif
+           ))
     {
         trigger_solo_watch_menu(0);
     }
@@ -5534,7 +5697,16 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         moveData.speedVertaUp = ftemp_nostack_spE8;
     }
 
+#ifdef PORT
+    /* D1208: Game.NoBondHitstun -- in single player a hit locks Bond's trigger
+     * while the damage display runs; the key keeps him able to fire (the
+     * 007 Plus "Damage Hitstun" option gates this same test). Default 0 =
+     * original. */
+    extern s32 portNoBondHitstun;
+    if (bondviewGetIfCurrentPlayerDamageShowTime() && getPlayerCount() == 1 && !portNoBondHitstun)
+#else
     if (bondviewGetIfCurrentPlayerDamageShowTime() && getPlayerCount() == 1)
+#endif
     {
         moveData.triggerOn = 0;
     }
@@ -6133,6 +6305,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         g_CurrentPlayer->controldef = CONTROLLER_CONFIG_KISSY;
     }
 
+    /* D194 GEPD-mirror aim: the port overwrites crosshair/gun/camera state
+     * every tick while aiming (port/src/input.c), which nullifies the damped
+     * auto-centre below -- exactly how GEPD's plugin coexists with this code
+     * (it patches nothing here; its per-frame writes simply win). */
     if (g_CurrentPlayer->controldef == CONTROLLER_CONFIG_HONEY)
     {
         gunSetAimType(0);
@@ -6147,6 +6323,14 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         else
         {
             sp70 = g_CurrentPlayer->speedtheta * 0.3f;
+#ifdef PORT
+            /* D642 (#147, Rule-2 approved 2026-10-18): feed the swivel from mouse yaw
+             * (port/src/input.c portGunSwivelTheta; 0 for pad turns). */
+            {
+                extern float portGunSwivelTheta(float dt);
+                sp70 += portGunSwivelTheta(g_GlobalTimerDelta) * 0.3f;
+            }
+#endif
         }
 
         if (moveData.canAutoAim
@@ -7528,6 +7712,16 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         f32 weapon_speed_verta;
 
         sp14C_temp = g_CurrentPlayer->speedtheta;
+#ifdef PORT
+        {
+            /* D428 (#117): direct mouse look leaves speedtheta ~0; add the
+             * equivalent yaw speed so the gun lags turns again (player 0 owns
+             * the mouse). Defined in port/src/input.c. */
+            extern float portGunSwayTheta(float dt);
+            if (get_cur_playernum() == 0)
+                sp14C_temp += portGunSwayTheta(g_GlobalTimerDelta);
+        }
+#endif
         weapon_speed_verta =
             (g_CurrentPlayer->speedverta / 0.7f) +
             (g_CurrentPlayer->field_A4 / CHR_OBJ_MAXSPEED);
@@ -7671,10 +7865,19 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                         if (sp6C->actiontype == ACT_DIE)
                         {
 #if defined(VERSION_US)
+                            /* D425 (#115): CHRFLAG is unsigned on GCC (has 0x80000000); N64 tests the sign bit */
+#ifdef PORT
+                            if (((s32)sp6C->chrflags << 7) >= 0)
+#else
                             if ((sp6C->chrflags << 7) >= 0)
 #endif
+#endif
 #if defined(VERSION_JP) || defined(VERSION_EU)
+#ifdef PORT
+                            if (((s32)sp6C->chrflags << 7) >= 0 && lvlGetControlsLockedFlag() == 0)
+#else
                             if ((sp6C->chrflags << 7) >= 0 && lvlGetControlsLockedFlag() == 0)
+#endif
 #endif
                             {
                                 sp6C->chrflags |= CHRFLAG_01000000;
@@ -7781,6 +7984,9 @@ void bondviewFrozenMoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         return;
     }
 
+#ifdef PORT
+    room_pointer_tile = (struct StandTile *)0; /* D957 R13: out param was read uninitialised if the tick left it unset */
+#endif
     bondviewFrozenCameraTick(buttons, oldbuttons, &property_pos, &property_pos2, &property_offset, &room_pointer_tile, &stan_walk_start);
     currentPlayerSetCameraMode(1);
     bondviewSetCurrentPlayerPosition(&property_pos, &property_pos2, &property_offset, room_pointer_tile, &stan_walk_start);
@@ -7807,6 +8013,21 @@ s16 getHeight330or240(void)
 
     return SCREEN_HEIGHT;
 }
+
+#ifdef GE_ONLINE
+extern int netplayFullViewLocal(s32 playernum);
+/* D1069: the player count the viewport LAYOUT sees (1 for the local seat of a
+ * live online stage: full screen; the real count everywhere else). */
+static s32 bondviewLayoutPlayerCount(void)
+{
+    if (netplayFullViewLocal(get_cur_playernum()))
+        return 1;
+    return getPlayerCount();
+}
+#else
+/* Non-online builds (incl. the byte-matching N64 build) see the retail call. */
+#define bondviewLayoutPlayerCount() getPlayerCount()
+#endif
 
 s16 bondviewGetCurrentPlayerViewportWidth(void)
 {
@@ -7856,7 +8077,7 @@ s16 bondviewGetCurrentPlayerViewportHeight(void)
 {
     f32 t;
 
-    if (getPlayerCount() >= 2)
+    if (bondviewLayoutPlayerCount() >= 2)
     {
         return VIEWPORT_HEIGHT_4P;
     }
@@ -7902,7 +8123,7 @@ s16 bondviewGetCurrentPlayerViewportUly(void)
 {
     f32 t;
 
-    if (getPlayerCount() == 2)
+    if (bondviewLayoutPlayerCount() == 2)
     {
         if (get_cur_playernum() == 0)
         {
@@ -7916,7 +8137,7 @@ s16 bondviewGetCurrentPlayerViewportUly(void)
         return VIEWPORT_ULY_2P_PLAYER_2;
     }
 
-    if (getPlayerCount() >= 3)
+    if (bondviewLayoutPlayerCount() >= 3)
     {
         if (get_cur_playernum() < 2)
         {
@@ -8021,10 +8242,18 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
 
     if ((cameraBufferToggle != 0) && (viGetFrameBuf2() == (u8*)(cfb_16[1])))
     {
-        viSetFrameBuf2((u8 *) resolution);
+        viSetFrameBuf2(PORT_N64PTR(u8, resolution));
     }
 
 #ifdef VERSION_EU
+#ifdef PORT
+    extern f32 portNativeAspect(void);   /* D334, see the NTSC branch below */
+    if (portNativeAspect() > 0.0f)
+    {
+        faspect = ((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * portNativeAspect();
+    }
+    else
+#endif
     if (get_screen_ratio() == SCREEN_RATIO_16_9)
     {
         faspect = ((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * WIDESCREEN_ASPECT;
@@ -8044,6 +8273,19 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
 
 #else
 
+#ifdef PORT
+    /* D334 (native widescreen, Rule-2 approved 2026-09-23): the N64 16:9 mode
+     * below with WIDESCREEN_ASPECT replaced by the real window aspect -- see
+     * portNativeAspect() (port/src/video.c). The in-game "Ratio 16:9" option
+     * is ignored while this is on (the window is the ratio). */
+    extern f32 portNativeAspect(void);
+    if (portNativeAspect() > 0.0f)
+    {
+        set_cur_player_aspect(((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * portNativeAspect());
+        viSetAspect(((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * portNativeAspect());
+    }
+    else
+#endif
     if (get_screen_ratio() == SCREEN_RATIO_16_9)
     {
         set_cur_player_aspect(((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * WIDESCREEN_ASPECT);
@@ -8186,22 +8428,6 @@ void store_BONDdata_curpos_to_previous(void) {
 /**
  * Address: 7F0876C4
  */
-/* D197: player fields 0x5C/0x60/0x64/0x68 hold matrix addresses in an s32,
- * the N64 struct layout, so storing a dynAllocateMatrix() result truncates it
- * and casting it straight back dereferences the low half. The window's low 32
- * bits are the N64 address, so putting the base back recovers the pointer
- * exactly. Store as the struct says, convert at the use site (the PD
- * ground-truth pattern, see findings.md D3x).
- *
- * Only where the CPU dereferences the value. A gSPMatrix argument must stay
- * the truncated N64 address, because that is what the display list carries and
- * what fast3d's seg_addr resolves. */
-#ifdef PORT
-#define PORT_HOSTP(type, field) ((type)N64_TO_HOST((u32)(field)))
-#else
-#define PORT_HOSTP(type, field) ((type)(field))
-#endif
-
 void bondviewUpdateCameraMatrices(coord3d* cam_pos, coord3d* cam_look_dir, coord3d* cam_up)
 {
     Mtx sp108;
@@ -8216,13 +8442,24 @@ void bondviewUpdateCameraMatrices(coord3d* cam_pos, coord3d* cam_look_dir, coord
     s32 j;
     s32 i;
 
+#ifdef PORT
+    {   /* D1004: the camera actually drawn, for the F12 line (port/src/camview.c) */
+        extern void portCamViewNote(const void *pos, const void *look);
+        portCamViewNote(cam_pos, cam_look_dir);
+    }
+#endif
     i = bondviewGetCurrentPlayersRoom();
     bondviewUpdateCurrentRoomPosition(i);
 
     g_CurrentPlayer->field_5C = dynAllocateMatrix();
     g_CurrentPlayer->field_60 = dynAllocateMatrix();
+#ifdef PORT
+    g_CurrentPlayer->field_64 = (Mtxf *)dynAllocateMatrix();
+    g_CurrentPlayer->field_68 = (Mtxf *)dynAllocateMatrix();
+#else
     g_CurrentPlayer->field_64 = dynAllocateMatrix();
     g_CurrentPlayer->field_68 = dynAllocateMatrix();
+#endif
 
     lookat = dynAllocateLights(2);
 
@@ -8246,12 +8483,12 @@ void bondviewUpdateCameraMatrices(coord3d* cam_pos, coord3d* cam_look_dir, coord
         clpos.x, clpos.y, clpos.z,
         cam_up->x, cam_up->y, cam_up->z);
 
-    matrix_4x4_set_lookat(PORT_HOSTP(Mtxf *, g_CurrentPlayer->field_64),
+    matrix_4x4_set_lookat(PORT_N64PTR(Mtxf, g_CurrentPlayer->field_64),
         cam_pos->x, cam_pos->y, cam_pos->z,
         cam_look_dir->x, cam_look_dir->y, cam_look_dir->z,
         cam_up->x, cam_up->y, cam_up->z);
 
-    matrix_4x4_set_basis_and_position(PORT_HOSTP(Mtxf *, g_CurrentPlayer->field_68),
+    matrix_4x4_set_basis_and_position(PORT_N64PTR(Mtxf, g_CurrentPlayer->field_68),
         cam_pos->x, cam_pos->y, cam_pos->z,
         cam_look_dir->x, cam_look_dir->y, cam_look_dir->z,
         cam_up->x, cam_up->y, cam_up->z);
@@ -8277,21 +8514,28 @@ void bondviewUpdateCameraMatrices(coord3d* cam_pos, coord3d* cam_look_dir, coord
 	}
 
     guMtxF2L((f32 (*)[4]) &sp60, temp_s0);
+#ifdef PORT
+    set_BONDdata_field_10E0(temp_s0);
+#else
     set_BONDdata_field_10E0((s32) temp_s0);
+#endif
 
     scale = bgGetLevelVisibilityScale();
 
     matrix_scalar_multiply(scale, spC4.m[0]);
-    guMtxF2L((f32 (*)[4]) &spC4, PORT_HOSTP(Mtx *, g_CurrentPlayer->field_5C));
-    sub_GAME_7F059334(PORT_HOSTP(s32 *, g_CurrentPlayer->field_5C),
-                      PORT_HOSTP(s32 *, g_CurrentPlayer->field_60));
+    guMtxF2L((f32 (*)[4]) &spC4, PORT_N64PTR(Mtx, g_CurrentPlayer->field_5C));
+    sub_GAME_7F059334(PORT_N64PTR(s32, g_CurrentPlayer->field_5C), PORT_N64PTR(s32, g_CurrentPlayer->field_60));
 
-    currentPlayerSetMatrix10C8(PORT_HOSTP(Mtx *, g_CurrentPlayer->field_5C));
-    currentPlayerSetMatrix10C4(PORT_HOSTP(Mtx *, g_CurrentPlayer->field_60));
-    currentPlayerSetMatrix10CC(PORT_HOSTP(Mtxf *, g_CurrentPlayer->field_64));
-    currentPlayerSetViewToWorldMtxf(PORT_HOSTP(Mtxf *, g_CurrentPlayer->field_68));
+    currentPlayerSetMatrix10C8(PORT_N64PTR(Mtx, g_CurrentPlayer->field_5C));
+    currentPlayerSetMatrix10C4(PORT_N64PTR(Mtx, g_CurrentPlayer->field_60));
+    currentPlayerSetMatrix10CC(PORT_N64PTR(Mtxf, g_CurrentPlayer->field_64));
+    currentPlayerSetViewToWorldMtxf(PORT_N64PTR(Mtxf, g_CurrentPlayer->field_68));
 
+#ifdef PORT
+    sub_GAME_7F078464(lookat);
+#else
     sub_GAME_7F078464((s32) lookat);
+#endif
     bondviewUpdateFrustumPlanes();
     store_BONDdata_curpos_to_previous();
 }
@@ -8340,6 +8584,12 @@ Gfx *bondviewRenderDebugBondView(Gfx *gdl)
     }
 #endif
 
+#ifdef PORT
+    {   /* D1004: GE_CAMVIEW places the camera (port/src/camview.c; inert unset) */
+        extern void portCamViewTick(void);
+        portCamViewTick();
+    }
+#endif
     if (g_CurrentPlayer->cameramode == 1) {
         cam_pos.x = g_CurrentPlayer->pos.x;
         cam_pos.y = g_CurrentPlayer->pos.y;
@@ -8419,7 +8669,18 @@ void bondviewSelectCuff(Model *model, ModelFileHeader *header, s32 switchindex)
 
     local = fileGetBondForCurrentFolder();
     switches = header->Switches;
+#ifdef PORT
+    /* D191: same bug class as D141 (gunfire.c). `header->Switches` is a
+     * ModelNode* array -- 8-byte stride on PC, not 4 -- but this code byte-
+     * indexes it as `switchindex * 4`, so every `base[N]` below reads a
+     * misaligned half-pointer (a bogus non-NULL ModelNode*) and
+     * modelGetNodeRwData faults. Seen killing the first Bunker ii guard and
+     * on Statue after the Trevelyan cutscene. Use the real pointer stride;
+     * the `base = (u8*)switches + offset` math downstream is unchanged. */
+    offset = switchindex * (s32) sizeof(ModelNode *);
+#else
     offset = switchindex << 2;
+#endif
 
     if (1);
 
@@ -8737,7 +8998,17 @@ void mp_respawn_handler(void)
 {
     coord3d start_pos = ZeroCoordSpawnPos;
     f32 start_look_angle;
+#ifdef PORT
+    /* MACOS-CAST-CENSUS: PadRecord.stan is a StandTile* host pointer. An s32 local
+     * truncates it, and every consumer below (bondviewYPositionRelated,
+     * change_player_pos_to_target, prop->stan) rebuilds it unbased and
+     * dereferences it. Local only -- no struct/ABI impact -- and the s32 pad
+     * below keeps the N64 stack layout identical. The solo twin
+     * (bondview_r.c:102) already declares this StandTile*. */
+    StandTile *start_stan;
+#else
     s32 start_stan;
+#endif
     s32 pad;
     f32 stan_height;
     s32 var_v0;
@@ -8780,7 +9051,11 @@ void mp_respawn_handler(void)
     start_pos.z = g_Startpad[var_v1]->pos.z;
     start_stan = g_Startpad[var_v1]->stan;
 
+#ifdef PORT
+    stan_height = bondviewYPositionRelated(start_stan, start_pos.x, start_pos.z);  /* D604: start_stan is a StandTile* under PORT; the D441 (u32) cast truncated it */
+#else
     stan_height = bondviewYPositionRelated(start_stan, start_pos.x, start_pos.z);
+#endif
 
     start_pos.y = g_CurrentPlayer->eyeheight + stan_height;
     g_CurrentPlayer->field_70 = stan_height;
@@ -8795,7 +9070,11 @@ void mp_respawn_handler(void)
     g_CurrentPlayer->field_6C = (f32) (stan_height / 0.17000002f);
 #endif
 
+#ifdef PORT
+    change_player_pos_to_target(&g_CurrentPlayer->field_488, &start_pos, start_stan);  /* D604 */
+#else
     change_player_pos_to_target(&g_CurrentPlayer->field_488, &start_pos, start_stan);
+#endif
 
     g_CurrentPlayer->field_488.theta_transform.x = -sinf(start_look_angle);
     g_CurrentPlayer->field_488.theta_transform.y = 0.0f;
@@ -8803,7 +9082,11 @@ void mp_respawn_handler(void)
     g_CurrentPlayer->prop->pos.x = g_CurrentPlayer->bondprevpos.x = start_pos.f[0];
     g_CurrentPlayer->prop->pos.y = g_CurrentPlayer->bondprevpos.y = start_pos.f[1];
     g_CurrentPlayer->prop->pos.z = g_CurrentPlayer->bondprevpos.z = start_pos.f[2];
+#ifdef PORT
+    g_CurrentPlayer->prop->stan = start_stan;  /* D604 */
+#else
     g_CurrentPlayer->prop->stan = start_stan;
+#endif
 #if defined(VERSION_EU)
     g_CurrentPlayer->field_3B8.x = (f32) (g_CurrentPlayer->field_488.pos.x / 0.118799984f);
     g_CurrentPlayer->field_3B8.y = (f32) (g_CurrentPlayer->field_488.pos.y / 0.118799984f);
@@ -8829,7 +9112,11 @@ void mp_respawn_handler(void)
             switch (intro_record->type) 
             {
                 case 0: // INTROTYPE_SPAWN
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroSpawn));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroSpawn));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSpawn));
+#endif
                     break;
                 case 1: // INTROTYPE_ITEM
                     if (check_ramrom_flags() == ((struct SetupIntroAmmo*)intro_record)->is_demo_playback) {
@@ -8839,28 +9126,56 @@ void mp_respawn_handler(void)
                             bondinvAddInvItem(((struct SetupIntroItem*)intro_record)->item_right);
                         }
                     }
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroItem));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroItem));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroItem));
+#endif
                     break;
                 case 2: // INTROTYPE_AMMO
                     if (check_ramrom_flags() == ((struct SetupIntroAmmo*)intro_record)->is_demo_playback) {
                         give_cur_player_ammo(((struct SetupIntroAmmo*)intro_record)->ammo_type, ((struct SetupIntroAmmo*)intro_record)->ammo_amount);
                     }
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroAmmo));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroAmmo));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAmmo));
+#endif
                     break;
                 case 3: // INTROTYPE_SWIRL
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroSwirl));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroSwirl));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSwirl));
+#endif
                     break;
                 case 4: // INTROTYPE_ANIM
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroAnim));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroAnim));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAnim));
+#endif
                     break;
                 case 5: // INTROTYPE_CUFF
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroCuff));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroCuff));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCuff));
+#endif
                     break;
                 case 6: // INTROTYPE_CAMERA
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroCamera));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroCamera));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCamera));
+#endif
                     break;
                 default: // INTROTYPE_WATCH, INTROTYPE_CREDITS
-                    intro_record = PORT_PTRADD(struct SetupIntroEmpty *, intro_record, sizeof(struct SetupIntroEmpty));
+#ifdef PORT
+                    intro_record = (struct SetupIntroEmpty*)((uintptr_t)intro_record + sizeof(struct SetupIntroEmpty));
+#else
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroEmpty));
+#endif
                     break;
             }
     #ifdef DEBUG
@@ -9051,6 +9366,63 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
 }
 
 
+#ifdef PORT
+/* D226: the top dialogue's line breaks are authored into the text (no runtime
+ * wrap), so an unconditional HUD scale pushes long lines off-screen. Scale it
+ * as far as the widest line still fits between the text origin (view left +
+ * 0x1e, msg.x) and the same margin on the right. */
+static s32 portDialogueHudScalePercent(void)
+{
+    s32 hp = portHudScalePercent();
+    s32 th = 0, tw = 0;
+    s32 avail;
+    char *text;
+
+    if (hp <= 100) {
+        return hp;
+    }
+#if defined(LEFTOVERDEBUG)
+    text = stringbuffer_top[upper_text_buffer_index];
+#else
+    text = dword_CODE_bss_80079DC8[upper_text_buffer_index];
+#endif
+    if (text == NULL || text[0] == '\0') {
+        return hp;
+    }
+    textMeasure(&th, &tw, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
+    avail = viGetViewWidth() - 2 * 0x1e;
+    if (tw > 0 && tw * hp > avail * 100) {
+        hp = (avail * 100) / tw;
+        if (hp < 100) hp = 100;
+    }
+    return hp;
+}
+#endif
+
+#ifdef PORT
+/* D226: same width cap for the lower-left pickup / status message (and the
+ * level title card), measured with the fonts the bottom renderer uses. */
+static s32 portBottomHudScalePercent(void)
+{
+    s32 hp = portHudScalePercent();
+    s32 th = 0, tw = 0;
+    s32 avail;
+    char *text = stringbuffer_lowerleft[status_bar_text_buffer_index];
+
+    if (hp <= 100 || text[0] == 0) {
+        return hp;
+    }
+    textMeasure(&th, &tw, text, BONDVIEW_2ND_FONTTABLE(status_bar_text_buffer_index),
+                BONDVIEW_1ST_FONTTABLE(status_bar_text_buffer_index), 0);
+    avail = viGetViewWidth() - 2 * 0x1e;
+    if (tw > 0 && tw * hp > avail * 100) {
+        hp = (avail * 100) / tw;
+        if (hp < 100) hp = 100;
+    }
+    return hp;
+}
+#endif
+
 Gfx *maybe_mp_interface(Gfx *gdl)
 {
     s32 ulx;
@@ -9067,18 +9439,62 @@ Gfx *maybe_mp_interface(Gfx *gdl)
     if (g_CurrentPlayer->cameramode == 1)
     {
         bondviewIntroCameraTextTick();
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
+#ifdef PORT
+        PORT_HUD_SCALE_PCT(gdl, portBottomHudScalePercent(), viGetViewLeft(), viGetViewTop() + viGetViewHeight());   /* D226: bottom messages, width-capped */
+#endif
         gdl = hudmsgBottomRender(gdl);
+#ifdef PORT
+        PORT_HUD_SCALE_END(gdl);
+#endif
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
         bondviewUpperTextWindowTimerTick();
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
+#ifdef PORT
+        PORT_HUD_SCALE_PCT(gdl, portDialogueHudScalePercent(), viGetViewLeft() + 0x1e, viGetViewTop());   /* D226: dialogue, width-capped */
+#endif
         gdl = sub_GAME_7F08AAE8(gdl);
+#ifdef PORT
+        PORT_HUD_SCALE_END(gdl);
+#endif
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
         gdl = countdownTimerRender(gdl);
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
         gdl = currentPlayerDrawFade(gdl);
+#ifdef PORT
+        /* D335: end credits are centred 4:3 text -> keep their shape. */
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+        gdl = bondviewRenderCredits(gdl);
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+        return gdl;
+#else
         return bondviewRenderCredits(gdl);
+#endif
     }
 
     gunUpdateAndFireBothHands();
     gunRenderCasings(&gdl);
     gunRenderFirstPersonGunModels(&gdl);
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
     gdl = bondviewRenderWatch(gdl);
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
 
     if (g_CurrentPlayer->mpmenuon != 0)
     {
@@ -9093,11 +9509,23 @@ Gfx *maybe_mp_interface(Gfx *gdl)
     if (bondviewGetIfCurrentPlayerHealthShowTime() &&
         (g_CurrentPlayer->watch_animation_state == 0))
     {
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
         gdl = bondviewRenderGaugeBars(gdl);
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
     }
     else if (mpwatchShouldDisplayGauges())
     {
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
         gdl = bondviewRenderGaugeBars(gdl);
+#ifdef PORT
+        PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
         if (g_CurrentPlayer->healthdisplaytime > 0)
         {
             g_CurrentPlayer->healthdisplaytime -= g_ClockTimer;
@@ -9108,7 +9536,15 @@ Gfx *maybe_mp_interface(Gfx *gdl)
         }
     }
 
+#ifdef GE_ONLINE
+    /* D1072 H6 / D1091: a co-op solo-stage session (2P) also refreshes the
+     * objective cache + HUD text (from the host's statuses on the client); only on
+     * the local seat's pass (seat 0 on both sides, D1069) so the text lands on the
+     * rendered HUD */
+    if (getPlayerCount() == 1 || (netCoopSoloSetup() && get_cur_playernum() == 0))
+#else
     if (getPlayerCount() == 1)
+#endif
     {
         display_objective_status_text_on_status_change();
     }
@@ -9196,7 +9632,37 @@ Gfx *maybe_mp_interface(Gfx *gdl)
                         {
                             if (joyGetButtons(get_cur_playernum(), 0xB000))
                             {
-                                mp_respawn_handler();
+#ifdef GE_ONLINE
+                                /* D1063 (D1054 piece 5): respawn is a client
+                                 * ucmd + a server event. The CLIENT sends
+                                 * the request and waits for the server's
+                                 * event (which runs mp_respawn_handler
+                                 * here); the HOST (and every non-net
+                                 * session) runs it locally and, as host,
+                                 * broadcasts the event so the client
+                                 * mirrors the host's new life. */
+                                if (netplayActive() && !netplayIsHost())
+                                {
+                                    netplayRespawnRequest();
+                                }
+                                else if (netplayActive() && get_cur_playernum() != 0)
+                                {
+                                    /* D1068: the host's sim of the REMOTE seat
+                                     * never respawns from the wire button (an
+                                     * unreliable, possibly held-from-before
+                                     * press): the client's reliable
+                                     * RESPAWN_REQ is the one authority
+                                     * (netplayServerOnRespawnReq). */
+                                }
+                                else
+                                {
+#endif
+                                    mp_respawn_handler();
+#ifdef GE_ONLINE
+                                    if (netplayIsHost())
+                                        netplayServerEmitRespawnEvent(get_cur_playernum());
+                                }
+#endif
                             }
                         }
                     }
@@ -9206,12 +9672,42 @@ Gfx *maybe_mp_interface(Gfx *gdl)
     }
 
     bondviewIntroCameraTextTick();
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
+#ifdef PORT
+    PORT_HUD_SCALE_PCT(gdl, portBottomHudScalePercent(), viGetViewLeft(), viGetViewTop() + viGetViewHeight());   /* D226: bottom messages, width-capped */
+#endif
     gdl = hudmsgBottomRender(gdl);
+#ifdef PORT
+    PORT_HUD_SCALE_END(gdl);
+#endif
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
     bondviewUpperTextWindowTimerTick();
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
+#ifdef PORT
+    PORT_HUD_SCALE_PCT(gdl, portDialogueHudScalePercent(), viGetViewLeft() + 0x1e, viGetViewTop());   /* D226: dialogue, width-capped */
+#endif
     gdl = sub_GAME_7F08AAE8(gdl);
+#ifdef PORT
+    PORT_HUD_SCALE_END(gdl);
+#endif
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
     gunDrawSight(&gdl);
     gdl = generate_ammo_total_microcode(gdl);
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_CENTER);
+#endif
     gdl = countdownTimerRender(gdl);
+#ifdef PORT
+    PORT_HUD_ASPECT(gdl, GE_HUD_ASPECT_NONE);
+#endif
     gdl = display_red_blue_on_radar(gdl);
     return currentPlayerDrawFade(gdl);
 }
@@ -9296,6 +9792,10 @@ void bondviewKillCurrentPlayer(void)
             trigger_solo_watch_menu(1);
         }
 
+#ifdef GE_ONLINE
+        /* D1072 H6 / D1091: a co-op death respawns (D1068); it is not a mission KIA */
+        if (!netCoopSoloSetup())
+#endif
         g_isBondKIA = 1;
         g_CurrentPlayer->bonddead = 1;
 
@@ -9358,6 +9858,15 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
         hudMakeDamageSegments(g_CurrentPlayer->health_display_values, 0x2E, -1, currentPlayerGetHealth());
     }
 
+#ifdef GE_ONLINE
+    /* D1066 (GE_ONLINE hook, inert off a live client session): the
+     * client's health and death come only from the server's STATE; the
+     * client's own sim of guards/hazards/the mirror must not subtract
+     * health or run the death path locally. */
+    if (netplayClientSuppressLocalDamage())
+        return;
+#endif
+
     if (getPlayerCount() < 2 || (g_stopPlayFlag == 0 && g_gameOverFlag == 0))
     {
         if (g_PlayerIsInTank == 1)
@@ -9404,7 +9913,20 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                     {
                         // danger: if Bond could be damaged by toxic gas in multiplayer, playerid would be -1
                         // thus causing an out of bounds access
+#ifdef GE_ONLINE
+                        /* D1059 (D1054 piece 1): the retail per-player damage table
+                         * is indexed by the damage source's player -- in
+                         * co-op a teammate's hit is a real, recorded
+                         * event: a second Bond's prop has a valid player
+                         * index, so attribute it (a guard's shot keeps the
+                         * faithful -1 / no-record). */
+                        if (playerid >= 0)
+                        {
+                            g_playerPlayerData[playerid].damage_to_backside++;
+                        }
+#else
                         g_playerPlayerData[playerid].damage_to_backside++;
+#endif
                     }
                 }
 
@@ -9428,6 +9950,23 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                         if (getPlayerCount() >= 2)
                         {
                             sp2C = get_cur_playernum();
+#ifdef GE_ONLINE
+                            /* D1059 (D1054 piece 1): a non-player source
+                             * (hazard/guard death: playerid = -1, or any
+                             * out-of-range index) must not reach the
+                             * per-player tables below (set_cur_player,
+                             * kill_counts): book the death as the
+                             * victim's own (the suicide path --
+                             * sp2C == playerid below) instead of invalid
+                             * player data (the CoOp-USA.ips crash class;
+                             * the D1054 grant's term "treated as the
+                             * victim's suicide"). The faithful build keeps
+                             * the retail -1 hazard (retail 2P kills always
+                             * come from a valid player; the retail comment
+                             * above the damage block is hypothetical). */
+                            if (playerid < 0 || playerid >= getPlayerCount())
+                                playerid = sp2C;
+#endif
                             sp28 = 0;
 
                             if (get_scenario() == 3 && bondinvHasGoldenGun())
@@ -9478,7 +10017,16 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
 #else
     #define ZERO_7F08991C 0
 #endif
+#ifdef PORT
+                /* D1207: Game.NoBondKnockback -- skip only the shove a hit gives
+                 * Bond (bullets and explosions both arrive here). Damage, health,
+                 * the hit display below are unchanged; no RNG draw involved.
+                 * Default 0 = original. */
+                extern s32 portNoBondKnockback;
+                if (g_CurrentPlayer->damageshowtime < ZERO_7F08991C && !portNoBondKnockback)
+#else
                 if (g_CurrentPlayer->damageshowtime < ZERO_7F08991C)
+#endif
                 {
                     g_CurrentPlayer->bondshotspeed.x = g_CurrentPlayer->bondshotspeed.x + 2.0f * vectorx;
                     g_CurrentPlayer->bondshotspeed.z = g_CurrentPlayer->bondshotspeed.z + 2.0f * vectorz;
@@ -9489,6 +10037,27 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
 
 #undef ZERO_7F08991C
 
+#if defined(PORT)
+                /* D629/D1210: Game.NoDamageSound -- the hit sound effect when
+                 * Bond is hurt (BOND_GET_HIT1_SFX); guards' cries stay, as in
+                 * 007 Plus (MODOPT2_DISABLE_DAMAGE_SFX). Audio only: the damage state
+                 * above is already committed, so nothing else changes.
+                 * Default 0 = original. */
+                {
+                    extern s32 portNoDamageSound;
+                    if (!portNoDamageSound)
+                    {
+#if defined(VERSION_EU) || defined(VERSION_JP)
+                        if (!lvlGetControlsLockedFlag())
+                        {
+                            sndPlaySfx(g_musicSfxBufferPtr, BOND_GET_HIT1_SFX, 0);
+                        }
+#else
+                        sndPlaySfx(g_musicSfxBufferPtr, BOND_GET_HIT1_SFX, 0);
+#endif
+                    }
+                }
+#else
 #if defined(VERSION_EU) || defined(VERSION_JP)
                 if (!lvlGetControlsLockedFlag())
                 {
@@ -9496,6 +10065,7 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                 }
 #else
                 sndPlaySfx(g_musicSfxBufferPtr, BOND_GET_HIT1_SFX, 0);
+#endif
 #endif
             }
         }
@@ -9825,7 +10395,7 @@ void hudmsgsSetOff(s32 flags)
 
 #ifdef VERSION_US
 #ifdef PORT
-void setFontTables(void *arg0, void *arg1)
+void setFontTables(struct fontchar *arg0, struct font *arg1)
 #else
 void setFontTables(s32 arg0, s32 arg1)
 #endif
@@ -10033,9 +10603,6 @@ Gfx* hudmsgBottomRender(Gfx* arg0)
 
             view_vert = view_top - view_top_offset;
 #ifdef PORT
-            /* D197: these are addresses of stack locals, and the parameters
-             * are s32 *. The (s32) casts are a no-op on the N64 and drop the
-             * top half of a window stack address here. */
             arg0 = draw_blackbox_to_screen(arg0, &view_left, &view_vert, &view_horiz, &view_top);
 #else
             arg0 = draw_blackbox_to_screen(arg0, (s32) &view_left, (s32) &view_vert, (s32) &view_horiz, (s32) &view_top);
@@ -10294,6 +10861,7 @@ s32 playerTick(PropRecord *prop)
  
     index = getPlayerPointerIndex(prop);
     chr = prop->chr;
+
  
     if (chr != NULL)
     {
@@ -10310,7 +10878,7 @@ s32 playerTick(PropRecord *prop)
             g_playerPointers[index]->field_AC = 0;
             ret = chrTick(prop);
             g_playerPointers[index]->field_AC = 1;
- 
+
             g_playerPointers[index]->field_488.collision_position.x = g_playerPointers[index]->prop->pos.x;
             g_playerPointers[index]->field_488.collision_position.y = g_playerPointers[index]->prop->pos.y;
             g_playerPointers[index]->field_488.collision_position.z = g_playerPointers[index]->prop->pos.z;
@@ -10321,6 +10889,14 @@ s32 playerTick(PropRecord *prop)
             {
                 RenderPosView *rp = g_playerPointers[index]->bodyModel->render_pos;
                 matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), (Mtxf *) rp, (Mtxf *) mtx);
+#ifdef PORT
+                /* D243 history (M-170 freeze, M-190 teleport re-seed) removed
+                 * 2026-10-06 (D552): the shake's real cause was the M-189
+                 * sizeof(Model) buffer overlap; the remaining ~20-tick filter
+                 * convergence after a shot-change teleport is the original
+                 * camera swivel onto Bond (Dam ending), so the write below
+                 * and the look-at filter are the decomp's, unmodified. */
+#endif
                 g_playerPointers[index]->field_488.pos.x = mtx[12] + (mtx[4] * 7.0f);
                 g_playerPointers[index]->field_488.pos.y = mtx[13] + (mtx[5] * 7.0f);
                 g_playerPointers[index]->field_488.pos.z = mtx[14] + (mtx[6] * 7.0f);
@@ -10350,6 +10926,14 @@ s32 playerTick(PropRecord *prop)
         goto clear_and_return;
     }
  
+#ifdef GE_ONLINE
+    {   /* D1069 (Rule-2 pre-approved inert hook): the online mirror seat has
+         * neutral local input; feed its real ground velocity to the body-anim
+         * select below. No-op off a client session. */
+        extern void netplayMirrorMotion(s32 index);
+        netplayMirrorMotion(index);
+    }
+#endif
     anim = 0;
     firingtable = NULL;
     local90 = -1.0f;
@@ -10634,7 +11218,16 @@ join_768:
             if (ppointers[index]->bodyModel->anim2 == NULL)
             {
                 startframe = (0.0f <= frame) ? (frame) : (0.0f);
+#ifdef PORT
+                /* D603: `anim` is an s32 holding an N64-form address ((s32)ptr_animation_table + a ROM
+                 * offset, or a firing-table word). The D441 zero-extend is only right where the DRAM
+                 * window base is 0 (Windows/Linux); on arm64 macOS the base must be re-added
+                 * (PORT_N64PTR; identity at base 0) or modelSetAnimFrame faults on the bare 0x70xxxxxx
+                 * address (live 2P crash, stage 38, playerTick). §A1 s32-slot class, cf. D587/D595. */
+                modelSetAnimation(ppointers[index]->bodyModel, PORT_N64PTR(ModelAnimation, (u32)(anim)), 0, startframe, angle, 16.0f);
+#else
                 modelSetAnimation(ppointers[index]->bodyModel, (ModelAnimation *) anim, 0, startframe, angle, 16.0f);
+#endif
                 ppointers[index]->players_cur_animation = anim;
                 ppointers[index]->field_1288 = angle;
  
@@ -10867,12 +11460,7 @@ void sub_GAME_7F08BEEC(Mtxf *matrices, s32 count)
     for (i = 0, j = 0; i < count; i++, j += sizeof(Mtxf))
     {
 #ifdef PORT
-        /* D197: j is a byte offset (`j += sizeof(Mtxf)`), so this is
-         * `matrices` advanced by it. Truncating the pointer to add loses the
-         * top half. The matrix_4x4_f32_to_s32 call below already uses proper
-         * pointer arithmetic. */
-        matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(),
-                                        PORT_PTRADD(Mtxf *, matrices, j), &sp40);
+        matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), (Mtxf *)((uintptr_t)matrices + j), &sp40);
 #else
         matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), (Mtxf *)((u32)matrices + j), &sp40);
 #endif

@@ -11,6 +11,8 @@ void gfx_cc_get_features(uint64_t shader_id0, uint32_t shader_id1, struct CCFeat
 
     cc_features->opt_alpha = (shader_id1 & SHADER_OPT_ALPHA) != 0;
     cc_features->opt_fog = (shader_id1 & SHADER_OPT_FOG) != 0;
+    cc_features->opt_fog_linear = (shader_id1 & SHADER_OPT_FOG_LINEAR) != 0;
+    cc_features->opt_fog_fade = (shader_id1 & SHADER_OPT_FOG_FADE) != 0;
     cc_features->opt_texture_edge = (shader_id1 & SHADER_OPT_TEXTURE_EDGE) != 0;
     cc_features->opt_noise = (shader_id1 & SHADER_OPT_NOISE) != 0;
     cc_features->opt_2cyc = (shader_id1 & SHADER_OPT_2CYC) != 0;
@@ -18,6 +20,9 @@ void gfx_cc_get_features(uint64_t shader_id0, uint32_t shader_id1, struct CCFeat
     cc_features->opt_invisible = (shader_id1 & SHADER_OPT_INVISIBLE) != 0;
     cc_features->opt_grayscale = (shader_id1 & SHADER_OPT_GRAYSCALE) != 0;
     cc_features->opt_blur = (shader_id1 & SHADER_OPT_BLUR) != 0;
+    cc_features->opt_zupd_edge = (shader_id1 & SHADER_OPT_ZUPD_EDGE) != 0;
+    cc_features->opt_qol_solid = (shader_id1 & SHADER_OPT_QOL_SOLID) != 0;
+    cc_features->opt_qol_fringe = (shader_id1 & SHADER_OPT_QOL_FRINGE) != 0;
 
     cc_features->clamp[0][0] = (shader_id1 & SHADER_OPT_TEXEL0_CLAMP_S);
     cc_features->clamp[0][1] = (shader_id1 & SHADER_OPT_TEXEL0_CLAMP_T);

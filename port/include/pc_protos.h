@@ -28,8 +28,19 @@
  * "using typedef-name after 'struct'"), and no C++ TU has an implicit
  * declaration needing a fix here. C++ TUs keep their pre-D38 header exposure.
  */
+
 #ifndef _PC_PROTOS_H_
 #define _PC_PROTOS_H_
+
+#if defined(__APPLE__)
+/* Darwin SDK headers expose these libc calls as fortify function-like
+ * macros. This legacy declaration list needs their actual symbol names. */
+#undef memcpy
+#undef snprintf
+#undef strcat
+#undef strcpy
+#undef strncpy
+#endif
 
 #if defined(PORT) && defined(PLATFORM_64BIT) && !defined(__cplusplus)
 
@@ -71,6 +82,11 @@ void alloc_false_GUARDdata_to_exec_global_action();
 void alloc_init_GUARDdata_entries();
 void alloc_load_expand_ani_table();
 void assert();
+/* D324: GE's <stdlib.h> stub (#if 0'd body) declares neither; an implicit
+ * `int f()` declaration reads the xmm0 double return from eax -> garbage.
+ * port/src TUs that include <stdlib.h> get these from port/shim/stdlib.h. */
+double atof();
+double strtod();
 char * bgDebPrintROOMID();
 void bgFindRoomsAlongSegment();
 s32 bgGetConnectedRooms();
@@ -206,7 +222,7 @@ void free();
  * truncated to int (crashed configGetFrameDump on Linux). */
 char * getenv();
 void * realloc();
-int frontGetPlayersFavoriteWeaponInHand();
+u16 * frontGetPlayersFavoriteWeaponInHand();
 void generate_player_thrown_grenade();
 void generate_player_thrown_knife();
 void generate_player_thrown_object();
@@ -471,7 +487,7 @@ s16 viGetX();
 s16 viGetY();
 void viSetColorMode16Bit();
 void viSetColorMode32Bit();
-Vertex *vtxstore_allocate();  /* D197: returns a Vertex address, not an s32 */
+void *vtxstore_allocate(); /* D457: was s32 */
 Gfx* watchRenderController();
 Gfx * watchRenderControllerOpaque();
 u32 weaponLoadProjectileModels();
