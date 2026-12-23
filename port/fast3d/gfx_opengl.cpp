@@ -82,7 +82,7 @@ static void gfx_opengl_bind_framebuffer(GLenum target, GLuint fbo) {
     glad_glBindFramebuffer(target, fbo ? fbo : gl_window_fbo);
 }
 
-GLuint gfx_opengl_window_fbo(void) {
+extern "C" GLuint gfx_opengl_window_fbo(void) {
     return gl_window_fbo;
 }
 
