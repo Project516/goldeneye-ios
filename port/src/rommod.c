@@ -2885,16 +2885,11 @@ static int rmiWriteAll(const char *path, const u8 *buf, u32 size)
  * there is nothing here to defend against beyond the usual file/dir test). */
 static void rmiRemoveTree(const char *path)
 {
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return;
-    if (!S_ISDIR(st.st_mode)) {
+    DIR *d = opendir(path);
+    if (!d) {
         remove(path);
         return;
     }
-    DIR *d = opendir(path);
-    if (!d)
-        return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
